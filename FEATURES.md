@@ -760,3 +760,47 @@ last.
 | Denial | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | Denial shell (`deniald`), `dmail` and `hexagonrpcd` running on `denial-mobile-2026.12.06` |
 | Native apps | works | 2026-12-17, PERP-0006-DENIAL (7.3.7), user | |
 | Android apps | partial | 2026-12-17, PERP-0006-DENIAL (7.3.7), probe | Droidloom cell boots cleanly with `adsp-rpc-remote-heap` `no-map` (zero external aborts); interactive app testing pending |
+
+## opal: Xiaomi Redmi Note 11S 5G (MT6833)
+
+| Feature | Status | Tested | Notes |
+| --- | --- | --- | --- |
+| Boot | untested | | The slot Android last ran from (`boot_<slot>`, 128 MiB, header v2, stock DTB table kept for LK, FDT handoff, erofs tail). Stock firmware `V816.0.4.0.TGLEUXM` mounted read-only from `super/vendor<slot>`. Whether LK starts an image with an unsigned AVB footer is not known yet |
+| Display | not started | | Novatek NT36672C LCD on MIPI C-PHY, 1080x2400 at 60/90 Hz; no DSI or panel driver yet: the bootloader's framebuffer (`simple-framebuffer`) |
+| Brightness | not started | | |
+| Wake from screen off | not started | | |
+| GPU | not started | | Mali-G57 MC2 (Valhall v9 JM); panfrost has no MT6833 entry |
+| Touch | not started | | NT36672C on SPI1 through the in-tree Novatek SPI driver (`novatek,NVT-ts-spi`), firmware from stock `vendor` |
+| Keys | not started | | |
+| Haptics | not started | | Awinic AW86927 LRA (`aw86927-haptics`) |
+| Storage | untested | | UFS. An earlier out-of-tree kernel reset the SoC under heavy I/O while UFS runtime PM was on |
+| USB device | untested | | MUSB + T-PHY |
+| USB host | not started | | |
+| Video out (USB-C) | none | | USB 2.0 only |
+| Charging | not started | | MT6360 charger and USB-C |
+| Battery | not started | | |
+| Wi-Fi | not started | | MediaTek CONNAC (`soc2_2`), only a vendor driver so far |
+| Bluetooth | not started | | Same chip as Wi-Fi |
+| Speakers | not started | | |
+| Microphones | not started | | |
+| Headphone jack | not started | | 3.5 mm jack (MT6359 accdet) |
+| Mobile data | not started | | |
+| SMS | not started | | |
+| Calls | not started | | No calls, emergency calls included |
+| Call audio | not started | | |
+| VoLTE | not started | | |
+| GNSS | not started | | |
+| NFC | not started | | ST21NFC |
+| Camera | not started | | |
+| Video decode | not started | | |
+| Rotation | not started | | |
+| Light and proximity | ? | | |
+| Compass and gyroscope | not started | | |
+| Fingerprint | not started | | Goodix side capacitive sensor on the Beanpod iSEE TEE: needs a worker for its trusted app |
+| Suspend | not started | | |
+| Cooling | not started | | MT6833 LVTS and the board's NTCs: needed before charging under load |
+| Denial | untested | | Only the bootloader's framebuffer, no render node |
+| Native apps | untested | | |
+| Android apps | untested | | |
+| Torch | not started | | MT6360 flash LED |
+| Infrared | not started | | IR transmitter on a PWM |

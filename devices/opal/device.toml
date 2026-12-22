@@ -1,0 +1,39 @@
+# Xiaomi Redmi Note 11S 5G (opal).
+codename = "opal"
+model = "Xiaomi Redmi Note 11S 5G"
+chassis = "handset"
+soc = "mt6833"
+dtb = "mediatek/mt6833-xiaomi-opal.dtb"
+
+[display]
+# A Novatek NT36672C LCD on MIPI C-PHY. linux-perpetua has no DSI or panel
+# driver for it yet: the kernel draws on the framebuffer the bootloader
+# leaves lit (simple-framebuffer).
+resolution = [1080, 2400]
+refresh_hz = [60, 90]
+
+[touch]
+# Novatek NT36672C on SPI1, which loads its firmware from the host: the
+# in-tree Novatek SPI driver (nt36536), the firmware from stock vendor.
+controller = "novatek,NVT-ts-spi"
+
+[gpu]
+# Mali-G57 MC2 (Valhall v9 JM); panfrost has no MT6833 entry yet.
+compatible = "mediatek,mt6833-mali"
+
+[haptics]
+actuator = "Awinic AW86927 LRA"
+input_name = "aw86927-haptics"
+
+# Kernel updates (services/boot/phonewave-boot): image/publish copies this
+# into the signed list Packages reads. partitions: what a boot update
+# writes, boot and the shared init_boot, or boot alone where it carries the
+# early userspace; running: phonewave-boot writes them from the running
+# system; bootloader: the bootloader's fastboot does, the way back from a
+# kernel that never starts.
+# Not yet written from the running system on this phone: the bootloader's
+# fastboot until someone has.
+[boot]
+partitions = ["boot"]
+running = false
+bootloader = true

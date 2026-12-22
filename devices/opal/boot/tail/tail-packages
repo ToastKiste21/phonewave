@@ -1,0 +1,3 @@
+# MediaTek CCCI NVRAM proxy daemon (enable once linux-perpetua runs the
+# MT6833 modem and mtk-ccci-fsd knows its drives).
+# mtk-ccci-fsd
