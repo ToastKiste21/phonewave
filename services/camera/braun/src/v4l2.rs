@@ -317,6 +317,8 @@ pub const VIDIOC_DQBUF: libc::c_ulong = iowr(b'V', 17, size_of::<Buffer>());
 pub const VIDIOC_STREAMON: libc::c_ulong = iow(b'V', 18, size_of::<i32>());
 pub const VIDIOC_STREAMOFF: libc::c_ulong = iow(b'V', 19, size_of::<i32>());
 
+/// The driver could not write all of the buffer.
+pub const BUF_FLAG_ERROR: u32 = 0x40;
 pub const BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 pub const MEMORY_MMAP: u32 = 1;
 pub const MEMORY_FLAG_NON_COHERENT: u8 = 1;

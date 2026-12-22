@@ -24,6 +24,9 @@ const CSIPHYS: u32 = 8;
 const CSIDS: u32 = 5;
 /// Buffers queued to the video node.
 const BUFFERS: u32 = 4;
+/// The most broken frames in a row that are passed over before one is taken
+/// as it is.
+const BROKEN: u32 = 2 * BUFFERS;
 
 /// One mmap'd capture buffer (plus its exported DMA-BUF fd when supported).
 struct Mapping {
@@ -257,6 +260,8 @@ impl Device {
         self.dequeue(true)
     }
 
+    /// The next whole frame. One the driver marks as broken, because the
+    /// memory did not keep up with the sensor, goes straight back.
     fn dequeue(&mut self, drain: bool) -> io::Result<Frame<'_>> {
         if let Some(index) = self.held.take() {
             self.queue(index)?;
@@ -266,21 +271,29 @@ impl Device {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: one pollfd for the video node.
-        let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
-        if ready == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "no frame from the sensor",
-            ));
-        }
-        if ready < 0 {
-            return Err(io::Error::last_os_error());
-        }
         let mut planes = [Plane::default(); 1];
-        let mut buffer = self.buffer(0, &mut planes);
-        ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut buffer)?;
-        let mut index = buffer.index;
+        let mut broken = 0;
+        let mut index = loop {
+            poll.revents = 0;
+            // SAFETY: one pollfd for the video node.
+            let ready = unsafe { libc::poll(&mut poll, 1, 1000) };
+            if ready == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no frame from the sensor",
+                ));
+            }
+            if ready < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buffer = self.buffer(0, &mut planes);
+            ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut buffer)?;
+            if buffer.flags & v4l2::BUF_FLAG_ERROR == 0 || broken == BROKEN {
+                break buffer.index;
+            }
+            broken += 1;
+            self.queue(buffer.index)?;
+        };
         if drain {
             for _ in 0..self.buffers.len() {
                 poll.revents = 0;
@@ -288,9 +301,13 @@ impl Device {
                 if unsafe { libc::poll(&mut poll, 1, 0) } <= 0 {
                     break;
                 }
-                self.queue(index)?;
                 let mut next = self.buffer(0, &mut planes);
                 ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut next)?;
+                if next.flags & v4l2::BUF_FLAG_ERROR != 0 {
+                    self.queue(next.index)?;
+                    continue;
+                }
+                self.queue(index)?;
                 index = next.index;
             }
         }
