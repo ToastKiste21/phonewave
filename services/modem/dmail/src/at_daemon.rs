@@ -2036,8 +2036,12 @@ impl AtLife {
     }
 
     async fn maybe_connect_data(&mut self, d: &Daemon<'_>) {
-        if !d.settings.data_enabled || !self.radio(d) {
+        let roaming_off = self.props.roaming && !self.cfg.roaming_data.unwrap_or(true);
+        if !d.settings.data_enabled || !self.radio(d) || roaming_off {
             if self.session.is_some() {
+                if roaming_off {
+                    log("roaming: mobile data off, as the device file asks");
+                }
                 self.disconnect_data(d, "off").await;
             }
             return;

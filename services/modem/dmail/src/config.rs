@@ -92,6 +92,10 @@ pub struct AtConfig {
     /// dmail does not use them; the access technology then comes from
     /// `AT+COPS?` alone. Not set: true.
     pub cell_ids: Option<bool>,
+    /// false: no mobile data while the modem is roaming; a session ends when
+    /// roaming starts, and comes back at home. SetData still saves the
+    /// choice. Not set: true.
+    pub roaming_data: Option<bool>,
     /// A program, by absolute path, that dmail runs at the start of each
     /// life of the modem, before it waits for `modem_sysfs`, and kills
     /// after 60 s. Exit 0: go on. Exit 3: there is no modem in this boot,
@@ -513,6 +517,22 @@ ims_apn = "VZWIMS"
         assert!(!at.strict_sim && !at.radio_after_pin);
         assert_eq!(at.setup, None);
         assert_eq!(at.cell_ids, None);
+        assert_eq!(at.roaming_data, None);
+    }
+
+    #[test]
+    fn reads_the_at_policy_keys() {
+        let path =
+            std::env::temp_dir().join(format!("dmail-at-policy-{}.toml", std::process::id()));
+        let at = "[at]\nport = \"/dev/wwan0at0\"\ninterface = \"ccmni0\"\n";
+        fs::write(
+            &path,
+            format!("{at}cell_ids = false\nroaming_data = false\n"),
+        )
+        .unwrap();
+        let at = Device::load(&path).unwrap().at.unwrap();
+        assert_eq!((at.cell_ids, at.roaming_data), (Some(false), Some(false)));
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
