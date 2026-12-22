@@ -282,6 +282,23 @@ async fn radio_cleared(at: &AtClient, cfg: &AtConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// `AT+CFUN=1`, after the device file's attach APN where it has one.
+async fn radio_up(at: &AtClient, cfg: &AtConfig) -> Result<(), String> {
+    if let Some(apn) = &cfg.attach_apn {
+        // MD6297 needs its calibration done and an initial attach APN, or it
+        // refuses LTE and registers on 2G. Both live in the modem's RAM only.
+        at.cmd_timeout("AT+EPOC", radio_timeout(cfg)).await?;
+        at.cmd(&format!(r#"AT+EIAAPN="{apn}",0,"IP","IP",0,"","""#))
+            .await?;
+        if !gate_open(cfg) {
+            return Err("the radio is no longer cleared for use".into());
+        }
+    }
+    at.cmd_timeout("AT+CFUN=1", radio_timeout(cfg))
+        .await
+        .map(|_| ())
+}
+
 /// A command without its parameters.
 fn bare(cmd: &str) -> &str {
     if cmd.starts_with("ATD") {
@@ -1017,7 +1034,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
                     d.settings.radio_enabled = false;
                 }
                 Ok(()) => {
-                    if let Err(e) = at.cmd_timeout("AT+CFUN=1", radio_timeout(cfg)).await {
+                    if let Err(e) = radio_up(&at, cfg).await {
                         log(format!("AT+CFUN=1: {e}"));
                     }
                 }
@@ -1915,12 +1932,7 @@ impl AtLife {
                     self.refresh_modem(d).await;
                     let _ = reply.try_send(r);
                 } else {
-                    let r = self
-                        .at
-                        .cmd_timeout("AT+CFUN=1", radio_timeout(&self.cfg))
-                        .await
-                        .map(|_| ())
-                        .map_err(Error::Failed);
+                    let r = radio_up(&self.at, &self.cfg).await.map_err(Error::Failed);
                     let _ = reply.try_send(r);
                     self.refresh_modem(d).await;
                     self.maybe_connect_data(d).await;
@@ -1939,11 +1951,7 @@ impl AtLife {
                 let _ = self.at.cmd("AT+CFUN=0").await;
                 Timer::after(RADIO_OFF).await;
                 let r = match radio_cleared(&self.at, &self.cfg).await {
-                    Ok(()) => self
-                        .at
-                        .cmd_timeout("AT+CFUN=1", radio_timeout(&self.cfg))
-                        .await
-                        .map(|_| ()),
+                    Ok(()) => radio_up(&self.at, &self.cfg).await,
                     Err(e) => {
                         log(&e);
                         d.settings.radio_enabled = false;

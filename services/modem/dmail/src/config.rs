@@ -58,6 +58,11 @@ pub struct AtConfig {
     /// start their whole radio on `AT+CFUN=1`, far longer than other
     /// commands take.
     pub radio_timeout: Option<u16>,
+    /// The APN of the initial attach, "" for the network's choice. Before
+    /// each `AT+CFUN=1` dmail waits for the modem's calibration
+    /// (`AT+EPOC`) and sets it (`AT+EIAAPN`), in the modem's RAM: MD6297
+    /// refuses LTE without it and takes 2G.
+    pub attach_apn: Option<String>,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
@@ -234,6 +239,12 @@ impl Device {
             if at.port.is_empty() || at.interface.is_empty() {
                 return Err(format!(
                     "{}: [at] requires non-empty port and interface",
+                    path.display()
+                ));
+            }
+            if at.attach_apn.as_deref().is_some_and(|a| !valid_at_apn(a)) {
+                return Err(format!(
+                    "{}: attach_apn cannot go into an AT command",
                     path.display()
                 ));
             }
@@ -457,6 +468,23 @@ ims_apn = "VZWIMS"
         assert!(!at.ask_first);
         assert!(at.radio_gate.is_none() && at.before_radio.is_empty());
         assert_eq!(at.radio_timeout, None);
+        assert_eq!(at.attach_apn, None);
+    }
+
+    #[test]
+    fn checks_the_attach_apn() {
+        let path = std::env::temp_dir().join(format!("dmail-at-apn-{}.toml", std::process::id()));
+        let at = "[at]\nport = \"/dev/wwan0at0\"\ninterface = \"ccmni0\"\n";
+        for (text, apn) in [("\"\"", ""), ("\"internet.example\"", "internet.example")] {
+            fs::write(&path, format!("{at}attach_apn = {text}\n")).unwrap();
+            let device = Device::load(&path).unwrap();
+            assert_eq!(device.at.unwrap().attach_apn.as_deref(), Some(apn));
+        }
+        fs::write(&path, format!("{at}attach_apn = \"a\\\",1\"\n")).unwrap();
+        assert!(Device::load(&path).is_err());
+        fs::write(&path, format!("{at}attach_apm = \"\"\n")).unwrap();
+        assert!(Device::load(&path).is_err());
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
