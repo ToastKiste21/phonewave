@@ -514,6 +514,18 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
 
 /* ---------- AT response parsers ---------- */
 
+/// With `strict_sim`: whether `+ESIMS:` says a SIM is in. Only an explicit
+/// 0 means absent; a blank or partial answer is no card removal.
+fn sim_present(lines: &[String]) -> Option<bool> {
+    lines
+        .iter()
+        .find_map(|line| match line.strip_prefix("+ESIMS:")?.trim() {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        })
+}
+
 fn parse_quoted(s: &str) -> String {
     let s = s.trim();
     if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
@@ -750,6 +762,55 @@ fn parse_cnum(lines: &[String]) -> Option<String> {
     None
 }
 
+/// The SIM as dmail acts on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimSeen {
+    Absent,
+    Locked,
+    Ready,
+    /// No clear answer: busy, garbled, PIN2 and the like.
+    Unclear,
+}
+
+impl SimSeen {
+    fn name(self) -> &'static str {
+        match self {
+            SimSeen::Absent => "absent",
+            SimSeen::Locked => "locked",
+            SimSeen::Ready => "ready",
+            SimSeen::Unclear => "unclear",
+        }
+    }
+}
+
+/// Once a SIM answered clearly in a life, it becomes absent, locked or
+/// unclear only when the next read says the same. Ready counts at once, and
+/// so does a read right after a PIN.
+#[derive(Default)]
+struct Damper {
+    clear_once: bool,
+    seen: Option<SimSeen>,
+    doubt: Option<SimSeen>,
+}
+
+impl Damper {
+    fn judge(&mut self, now: SimSeen, fresh: bool) -> bool {
+        let take = fresh
+            || !self.clear_once
+            || now == SimSeen::Ready
+            || self.seen == Some(now)
+            || self.doubt == Some(now);
+        if take {
+            self.seen = Some(now);
+            self.doubt = None;
+            self.clear_once |= now != SimSeen::Unclear;
+        } else {
+            self.doubt = Some(now);
+        }
+        take
+    }
+}
+
 /// What `AT+CPIN?` says, word for word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cpin {
@@ -964,6 +1025,8 @@ struct AtLife {
     pin_blocked: Rc<Cell<bool>>,
     /// The SIM's last answer was unclear, and the journal said so.
     sim_unclear: bool,
+    /// With `strict_sim`: holds back a SIM that flickers.
+    damper: Damper,
     pending_urcs: VecDeque<Urc>,
     session: Option<DataSession>,
     dns_default: Option<bool>,
@@ -1140,6 +1203,7 @@ async fn life(
         rat_configured: false,
         pin_blocked,
         sim_unclear: false,
+        damper: Damper::default(),
         pending_urcs: VecDeque::new(),
         session: None,
         dns_default: None,
@@ -1255,6 +1319,12 @@ async fn life(
 
 impl AtLife {
     async fn refresh_modem(&mut self, d: &Daemon<'_>) {
+        self.refresh(d, false).await;
+    }
+
+    /// Reads the modem and publishes what it says. `fresh`: right after a
+    /// PIN, when what the SIM says counts at once.
+    async fn refresh(&mut self, d: &Daemon<'_>, fresh: bool) {
         self.props.radio_powered = d.settings.radio_enabled;
         if !d.settings.radio_enabled {
             self.props.state = "off".into();
@@ -1267,18 +1337,21 @@ impl AtLife {
             return;
         }
         // 1. SIM presence & PIN state
-        let sim_present = match self.at.cmd("AT+ESIMS?").await {
-            Ok(lines) => lines
-                .iter()
-                .find_map(|l| {
-                    l.strip_prefix("+ESIMS:")
-                        .and_then(|r| r.trim().parse::<u32>().ok())
-                })
-                .is_some_and(|v| v == 1),
-            Err(_) => true,
+        let Some(seen) = self.read_sim_lock(fresh).await else {
+            return;
         };
-
-        if !sim_present {
+        if seen == SimSeen::Unclear {
+            if !self.sim_unclear {
+                log("the SIM's answer is unclear: checking again on the next poll");
+                self.sim_unclear = true;
+            }
+            self.props.state = "searching".into();
+            self.props.attached = false;
+            d.bus.publish_modem(&self.props);
+            return;
+        }
+        self.sim_unclear = false;
+        if seen == SimSeen::Absent {
             self.props.state = "no-sim".into();
             self.props.technology = "none".into();
             self.props.signal = 0;
@@ -1296,25 +1369,15 @@ impl AtLife {
             return;
         }
 
-        match self.read_lock().await {
-            Some(Lock::Free) => self.sim_unclear = false,
-            Some(Lock::Pin(_) | Lock::Puk) => {
-                self.sim_unclear = false;
-                self.props.state = "locked".into();
-                self.props.attached = false;
-                d.bus.publish_modem(&self.props);
-                return;
+        if seen == SimSeen::Locked {
+            self.props.state = "locked".into();
+            self.props.attached = false;
+            // A clear lock, so no flicker: the session cannot go on.
+            if self.cfg.strict_sim && self.session.is_some() {
+                self.disconnect_data(d, "disconnected").await;
             }
-            None => {
-                if !self.sim_unclear {
-                    log("the SIM's answer is unclear: checking again on the next poll");
-                    self.sim_unclear = true;
-                }
-                self.props.state = "searching".into();
-                self.props.attached = false;
-                d.bus.publish_modem(&self.props);
-                return;
-            }
+            d.bus.publish_modem(&self.props);
+            return;
         }
 
         // Read IMSI, own number, and drain any stored SMS once after SIM ready
@@ -1441,6 +1504,55 @@ impl AtLife {
         }
 
         d.bus.publish_modem(&self.props);
+    }
+
+    /// Whether a SIM is in, from `AT+ESIMS?`. Without `strict_sim` as dmail
+    /// always read it: an answer without a 1 is no SIM, an error is a SIM.
+    /// With it None where the modem cannot tell.
+    async fn read_sim(&mut self) -> Option<bool> {
+        let lines = self.at.cmd("AT+ESIMS?").await;
+        if self.cfg.strict_sim {
+            return lines.ok().and_then(|l| sim_present(&l));
+        }
+        Some(match lines {
+            Ok(lines) => lines
+                .iter()
+                .find_map(|l| {
+                    l.strip_prefix("+ESIMS:")
+                        .and_then(|r| r.trim().parse::<u32>().ok())
+                })
+                .is_some_and(|v| v == 1),
+            Err(_) => true,
+        })
+    }
+
+    /// The SIM's presence and lock. With `strict_sim` damped: None when this
+    /// read is a change that waits for the next one to say the same. Nothing
+    /// is published or changed then, and the SIM is read again on the next
+    /// poll.
+    async fn read_sim_lock(&mut self, fresh: bool) -> Option<SimSeen> {
+        let retries = self.props.pin_retries;
+        let sim = self.read_sim().await;
+        let lock = if sim == Some(true) {
+            self.read_lock().await
+        } else {
+            None
+        };
+        let seen = match (sim, lock) {
+            (Some(false), _) => SimSeen::Absent,
+            (_, Some(Lock::Pin(_) | Lock::Puk)) => SimSeen::Locked,
+            (_, Some(Lock::Free)) => SimSeen::Ready,
+            _ => SimSeen::Unclear,
+        };
+        if self.cfg.strict_sim && !self.damper.judge(seen, fresh) {
+            self.props.pin_retries = retries;
+            log(format!(
+                "SIM {} once, waiting for the next read to say the same",
+                seen.name()
+            ));
+            return None;
+        }
+        Some(seen)
     }
 
     /// Whether the SIM waits for its PIN, with the tries left, or its PUK,
@@ -1885,6 +1997,7 @@ impl AtLife {
                     || line.starts_with("+C5GREG:")
                     || line.starts_with("+EUSIM:")
                     || line.starts_with("+ESIMIND:")
+                    || (self.cfg.strict_sim && line.starts_with("+ESIMS:"))
                 {
                     self.refresh_modem(d).await;
                     self.maybe_connect_data(d).await;
@@ -2080,6 +2193,9 @@ impl AtLife {
                 let _ = reply.try_send(r);
                 if ok {
                     Timer::after(Duration::from_millis(800)).await;
+                    // The prompt goes away at once, whatever the SIM says.
+                    self.props.state = "starting".into();
+                    d.bus.publish_modem(&self.props);
                 } else {
                     // The tries left come from the SIM, never from counting.
                     let epinc = self.at.cmd("AT+EPINC?").await.ok();
@@ -2088,7 +2204,7 @@ impl AtLife {
                         None => self.pin_blocked.set(true),
                     }
                 }
-                self.refresh_modem(d).await;
+                self.refresh(d, true).await;
                 self.maybe_connect_data(d).await;
             }
             Command::UnlockPin(pin, reply) => {
@@ -2359,6 +2475,44 @@ mod tests {
         assert!(!gate_open(&cfg) && gate_open(&AtConfig::default()));
         fs::write(&gate, "").unwrap();
         assert!(gate_open(&cfg));
+    }
+
+    #[test]
+    fn reads_sim_presence_strictly() {
+        assert_eq!(sim_present(&[]), None);
+        assert_eq!(sim_present(&["+ESIMS: ".into()]), None);
+        assert_eq!(sim_present(&["+ESIMS: 2".into()]), None);
+        assert_eq!(sim_present(&["+ESIMS: 0".into()]), Some(false));
+        assert_eq!(sim_present(&["OK".into(), "+ESIMS: 1".into()]), Some(true));
+    }
+
+    #[test]
+    fn damps_a_flickering_sim() {
+        use SimSeen::*;
+        let mut d = Damper::default();
+        // Before the first clear answer everything counts.
+        assert!(d.judge(Unclear, false) && d.judge(Locked, false));
+        assert!(d.judge(Locked, false));
+        // One odd read is held, the next good one wins.
+        assert!(!d.judge(Unclear, false));
+        assert!(d.judge(Locked, false));
+        assert!(!d.judge(Absent, false));
+        assert!(d.judge(Ready, false));
+        assert!(!d.judge(Absent, false));
+        assert!(!d.judge(Unclear, false));
+        assert!(!d.judge(Absent, false));
+        // Two in a row count.
+        assert!(d.judge(Absent, false));
+        assert!(d.judge(Absent, false));
+        assert!(d.judge(Ready, false));
+        assert!(!d.judge(Locked, false));
+        assert!(d.judge(Locked, false));
+        // Right after a PIN, at once.
+        assert!(d.judge(Ready, true));
+        assert!(d.judge(Unclear, true));
+        assert!(!d.judge(Absent, false));
+        assert!(d.judge(Unclear, false));
+        assert!(!d.judge(Locked, false));
     }
 
     #[test]
