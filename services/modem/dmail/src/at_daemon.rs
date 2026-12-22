@@ -4,6 +4,7 @@
 //! brings up raw-IP mobile data on a pre-created netdev (e.g. `ccmni0` over
 //! DPMAIF), publishing the exact same D-Bus interfaces as the QMI backend.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io;
@@ -26,6 +27,10 @@ use crate::{apn, resolved};
 
 const MODEM_READY_WAIT: Duration = Duration::from_secs(30);
 const AT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Empty reads, 50 ms apart, after which the port counts as gone.
+const GONE_AFTER: u32 = 20;
+/// Commands in a row without an answer after which dmail opens the port anew.
+const SILENT_AFTER: u32 = 3;
 const AT_ACTIVATE_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const ROUTE_METRIC: u32 = 10000;
@@ -67,6 +72,8 @@ struct AtClient {
     tx_fd: Async<OwnedFd>,
     cmd_tx: Sender<PendingCmd>,
     urc_rx: Receiver<Urc>,
+    /// Commands in a row that got no answer.
+    silent: Cell<u32>,
 }
 
 impl AtClient {
@@ -94,6 +101,7 @@ impl AtClient {
             tx_fd: tx_async,
             cmd_tx,
             urc_rx,
+            silent: Cell::new(0),
         })
     }
 
@@ -140,6 +148,8 @@ impl AtClient {
             None
         })
         .await;
+        let silent = self.silent.get() + 1;
+        self.silent.set(if res.is_none() { silent } else { 0 });
 
         match res {
             Some(Ok(AtResult::Ok(lines))) => Ok(lines),
@@ -277,6 +287,7 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
     let mut expect_pdu = ExpectPdu::None;
     let mut raw_buf = Vec::<u8>::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let mut zeros = 0;
 
     loop {
         if pending.is_none()
@@ -339,6 +350,13 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
             }
             Step::Cmd(Err(_)) => break,
             Step::Read(Ok(0)) => {
+                // A tty that was hung up reads 0 for good. A wwan port whose
+                // modem is gone fails with EIO instead.
+                zeros += 1;
+                if zeros == GONE_AFTER {
+                    log("the AT port went away");
+                    break;
+                }
                 Timer::after(Duration::from_millis(50)).await;
                 continue;
             }
@@ -347,8 +365,14 @@ async fn reader_task(rx_fd: Async<OwnedFd>, cmd_rx: Receiver<PendingCmd>, urc_tx
                 break;
             }
             Step::Read(Ok(n)) => {
+                zeros = 0;
                 raw_buf.extend_from_slice(&chunk[..n]);
             }
+        }
+        // Commands are queued before they are written: an answer that beat the
+        // queue to this task belongs to the command still in there.
+        if pending.is_none() {
+            pending = cmd_rx.try_recv().ok();
         }
 
         // Check for CMGS `> ` prompt before full line termination
@@ -970,6 +994,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         Cmd(Command),
         Routes,
         Tick,
+        Gone,
         Stop,
     }
 
@@ -977,6 +1002,10 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         if let Some(urc) = st.pending_urcs.pop_front() {
             st.on_urc(d, urc).await;
             continue;
+        }
+        if st.at.silent.get() >= SILENT_AFTER {
+            st.disconnect_data(d, "disconnected").await;
+            return Err("the modem no longer answers".into());
         }
 
         let tick_dur = match st.retry_at {
@@ -994,7 +1023,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
 
             future::or(
                 future::or(
-                    async { urc_rx.recv().await.map_or(Ev::Stop, Ev::Urc) },
+                    async { urc_rx.recv().await.map_or(Ev::Gone, Ev::Urc) },
                     async { commands.recv().await.map_or(Ev::Stop, Ev::Cmd) },
                 ),
                 future::or(
@@ -1026,6 +1055,10 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
             Ev::Stop => {
                 st.disconnect_data(d, "off").await;
                 return Ok(End::Stop);
+            }
+            Ev::Gone => {
+                st.disconnect_data(d, "disconnected").await;
+                return Err("the modem went away".into());
             }
             Ev::Routes => {
                 st.sync_dns(d).await;
