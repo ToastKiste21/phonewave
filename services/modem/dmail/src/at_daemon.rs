@@ -241,6 +241,38 @@ impl AtClient {
     }
 }
 
+fn gate_open(cfg: &AtConfig) -> bool {
+    cfg.radio_gate
+        .as_ref()
+        .is_none_or(|p| Path::new(p).exists())
+}
+
+/// Whether one field of the answer is `want`, quoted or not.
+fn has_field(lines: &[String], want: &str) -> bool {
+    want.is_empty()
+        || lines
+            .iter()
+            .any(|l| l.split([':', ',']).any(|f| parse_quoted(f) == want))
+}
+
+/// Whether the device file lets the radio go on: its gate is open and the
+/// checks before `AT+CFUN=1` pass. Without either, always.
+async fn radio_cleared(at: &AtClient, cfg: &AtConfig) -> Result<(), String> {
+    if !gate_open(cfg) {
+        return Err("the radio is not cleared for use".into());
+    }
+    for [cmd, want] in &cfg.before_radio {
+        let lines = at
+            .cmd(cmd)
+            .await
+            .map_err(|e| format!("radio stays off, {cmd}: {e}"))?;
+        if !has_field(&lines, want) {
+            return Err(format!("radio stays off, {cmd}: not {want}"));
+        }
+    }
+    Ok(())
+}
+
 /// A command without its parameters.
 fn bare(cmd: &str) -> &str {
     if cmd.starts_with("ATD") {
@@ -965,12 +997,21 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         }
     }
 
-    // Bring RF online (or off if airplane mode was saved)
+    // Bring RF online (or off if airplane mode was saved). A radio the
+    // device file does not clear stays off until it is asked for again.
     if let Ok(lines) = at.cmd("AT+CFUN?").await {
         let is_on = lines.iter().any(|l| l.contains("+CFUN: 1"));
         if d.settings.radio_enabled && !is_on {
-            if let Err(e) = at.cmd_timeout("AT+CFUN=1", Duration::from_secs(10)).await {
-                log(format!("AT+CFUN=1: {e}"));
+            match radio_cleared(&at, cfg).await {
+                Err(e) => {
+                    log(e);
+                    d.settings.radio_enabled = false;
+                }
+                Ok(()) => {
+                    if let Err(e) = at.cmd_timeout("AT+CFUN=1", Duration::from_secs(10)).await {
+                        log(format!("AT+CFUN=1: {e}"));
+                    }
+                }
             }
         } else if !d.settings.radio_enabled && is_on {
             if let Err(e) = at.cmd_timeout("AT+CFUN=4", Duration::from_secs(10)).await {
@@ -1078,6 +1119,18 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
             }
             Ev::Tick => {
                 poll_at = Instant::now() + POLL_INTERVAL;
+                if d.settings.radio_enabled && !gate_open(&st.cfg) {
+                    log("the radio is no longer cleared for use: turning it off");
+                    d.settings.radio_enabled = false;
+                    st.disconnect_data(d, "off").await;
+                    if let Err(e) = st
+                        .at
+                        .cmd_timeout("AT+CFUN=4", Duration::from_secs(10))
+                        .await
+                    {
+                        log(format!("AT+CFUN=4: {e}"));
+                    }
+                }
                 st.refresh_modem(d).await;
                 if let Some(at_t) = st.retry_at
                     && Instant::now() >= at_t
@@ -1837,6 +1890,11 @@ impl AtLife {
                 self.maybe_connect_data(d).await;
             }
             Command::SetRadioPower(powered, reply) => {
+                if powered && let Err(e) = radio_cleared(&self.at, &self.cfg).await {
+                    log(&e);
+                    let _ = reply.try_send(Err(Error::Failed(e)));
+                    return None;
+                }
                 d.settings.radio_enabled = powered;
                 let _ = config::save(&d.state_dir, config::RADIO_ENABLED, powered.into());
                 self.props.radio_powered = powered;
@@ -1875,13 +1933,19 @@ impl AtLife {
                 self.disconnect_data(d, "disconnected").await;
                 let _ = self.at.cmd("AT+CFUN=0").await;
                 Timer::after(RADIO_OFF).await;
-                let r = self
-                    .at
-                    .cmd_timeout("AT+CFUN=1", Duration::from_secs(10))
-                    .await
-                    .map(|_| ())
-                    .map_err(Error::Failed);
-                let _ = reply.try_send(r);
+                let r = match radio_cleared(&self.at, &self.cfg).await {
+                    Ok(()) => self
+                        .at
+                        .cmd_timeout("AT+CFUN=1", Duration::from_secs(10))
+                        .await
+                        .map(|_| ()),
+                    Err(e) => {
+                        log(&e);
+                        d.settings.radio_enabled = false;
+                        Err(e)
+                    }
+                };
+                let _ = reply.try_send(r.map_err(Error::Failed));
                 self.refresh_modem(d).await;
                 self.maybe_connect_data(d).await;
             }
@@ -2041,6 +2105,27 @@ mod tests {
         let parts = pdu::encode_submit("+393518513652", "test", 1, false).unwrap();
         assert_eq!(parts[0][0], 0x00);
         assert!(parts[0].len() > 1);
+    }
+
+    #[test]
+    fn checks_a_whole_field() {
+        let lines = vec![r#"+EGMC: "drdi_combine_idx", 31"#.to_string()];
+        assert!(has_field(&lines, "31") && has_field(&[], ""));
+        assert!(!has_field(&lines, "3") && !has_field(&lines, "131"));
+        assert!(has_field(&["+CPIN: READY".into()], "READY"));
+    }
+
+    #[test]
+    fn opens_the_radio_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("radio-cleared");
+        let cfg = AtConfig {
+            radio_gate: Some(gate.to_string_lossy().into_owned()),
+            ..AtConfig::default()
+        };
+        assert!(!gate_open(&cfg) && gate_open(&AtConfig::default()));
+        fs::write(&gate, "").unwrap();
+        assert!(gate_open(&cfg));
     }
 
     #[test]

@@ -61,7 +61,10 @@ fn run() -> Result<(), String> {
         store
     };
     let store = Arc::new(Mutex::new(store));
-    let settings = Settings::load(&state_dir);
+    let mut settings = Settings::load(&state_dir);
+    if device.at.as_ref().is_some_and(|at| at.ask_first) {
+        settings = settings.ask_first(&state_dir);
+    }
     let (commands_tx, commands) = async_channel::unbounded();
 
     let ex = LocalExecutor::new();

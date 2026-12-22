@@ -43,6 +43,17 @@ pub struct AtConfig {
     pub interface: String,
     /// Optional sysfs directory whose `state` file reports `ready`.
     pub modem_sysfs: Option<String>,
+    /// Without a saved choice the radio and mobile data stay off, until
+    /// someone turns them on.
+    #[serde(default)]
+    pub ask_first: bool,
+    /// A file that must exist for the radio to go on. Whoever watches over
+    /// the radio makes it and removes it: dmail then turns the radio off.
+    pub radio_gate: Option<String>,
+    /// Commands before each `AT+CFUN=1`, each with a field its answer must
+    /// have, or "" for any answer. One that fails keeps the radio off.
+    #[serde(default)]
+    pub before_radio: Vec<[String; 2]>,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
@@ -321,6 +332,13 @@ impl Settings {
             wifi_location: read(WIFI_LOCATION) == Some(1),
         }
     }
+
+    /// The radio and mobile data off, unless their choice is saved.
+    pub fn ask_first(mut self, dir: &Path) -> Self {
+        self.radio_enabled &= dir.join(RADIO_ENABLED).exists();
+        self.data_enabled &= dir.join(DATA_ENABLED).exists();
+        self
+    }
 }
 
 /// Saves one setting, replacing its file whole.
@@ -414,6 +432,46 @@ ims_apn = "VZWIMS"
         );
         let vzw = sit.extras(Some("us_vzw"));
         assert_eq!((vzw.ims_apn(), vzw.ims_attach()), ("IMS", true));
+    }
+
+    /// An AT device file from before the keys that change what dmail does:
+    /// each key is off, so such a phone runs as it did.
+    #[test]
+    fn an_at_device_file_without_the_new_keys() {
+        let path = std::env::temp_dir().join(format!("dmail-at-old-{}.toml", std::process::id()));
+        let text = "[at]\nport = \"/dev/ttyC0\"\ninterface = \"ccmni0\"\n\
+                    modem_sysfs = \"/sys/bus/platform/devices/10209000.modem\"\n";
+        fs::write(&path, text).unwrap();
+        let at = Device::load(&path).unwrap().at.unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(!at.ask_first);
+        assert!(at.radio_gate.is_none() && at.before_radio.is_empty());
+    }
+
+    #[test]
+    fn asks_first() {
+        let text = r#"
+[at]
+port = "/dev/wwan0at0"
+interface = "ccmni0"
+ask_first = true
+radio_gate = "/run/example/radio-cleared"
+before_radio = [["AT+ECAL?", "1"], ["AT+CPIN?", "READY"]]
+"#;
+        let at = toml::from_str::<Device>(text).unwrap().at.unwrap();
+        assert!(at.ask_first);
+        assert_eq!(at.radio_gate.as_deref(), Some("/run/example/radio-cleared"));
+        assert_eq!(at.before_radio[1], ["AT+CPIN?".to_string(), "READY".into()]);
+        let dir = tempfile::tempdir().unwrap();
+        let saved = || Settings::load(dir.path()).ask_first(dir.path());
+        assert!(!saved().radio_enabled && !saved().data_enabled);
+        save(dir.path(), RADIO_ENABLED, 1).unwrap();
+        assert!(saved().radio_enabled && !saved().data_enabled);
+        save(dir.path(), RADIO_ENABLED, 0).unwrap();
+        assert!(!saved().radio_enabled);
+        // Without ask_first, nothing saved still means on.
+        let fresh = tempfile::tempdir().unwrap();
+        assert!(Settings::load(fresh.path()).radio_enabled);
     }
 
     #[test]
