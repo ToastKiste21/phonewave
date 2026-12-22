@@ -1273,8 +1273,10 @@ impl AtLife {
         let stored = parse_cmgl(&lines);
         for (idx, hex) in stored {
             log(format!("draining stored SIM SMS index {idx}"));
-            self.handle_incoming_pdu(d, &hex, false).await;
-            let _ = self.at.cmd(&format!("AT+CMGD={idx}")).await;
+            // The SIM's copy goes once the store has the message, not before.
+            if self.handle_incoming_pdu(d, &hex, false).await {
+                let _ = self.at.cmd(&format!("AT+CMGD={idx}")).await;
+            }
         }
     }
 
@@ -1537,8 +1539,9 @@ impl AtLife {
 
     async fn on_urc(&mut self, d: &Daemon<'_>, urc: Urc) {
         match urc {
-            Urc::SmsPdu(hex) => self.handle_incoming_pdu(d, &hex, true).await,
-            Urc::StatusReportPdu(hex) => self.handle_incoming_pdu(d, &hex, true).await,
+            Urc::SmsPdu(hex) | Urc::StatusReportPdu(hex) => {
+                self.handle_incoming_pdu(d, &hex, true).await;
+            }
             Urc::Line(line) => {
                 if line == "RING" || line.starts_with("+CLIP:") || line.starts_with("+ECPI:") {
                     self.refresh_calls(d).await;
@@ -1582,13 +1585,14 @@ impl AtLife {
         }
     }
 
-    async fn handle_incoming_pdu(&self, d: &Daemon<'_>, hex: &str, need_cnma: bool) {
+    /// Whether the store took the message.
+    async fn handle_incoming_pdu(&self, d: &Daemon<'_>, hex: &str, need_cnma: bool) -> bool {
         let Some(raw) = decode_hex(hex) else {
             log("incoming SMS: invalid hex PDU");
             if need_cnma {
                 let _ = self.at.cmd("AT+CNMA").await;
             }
-            return;
+            return false;
         };
         let tpdu = match pdu::skip_smsc(&raw) {
             Ok(t) => t,
@@ -1597,9 +1601,10 @@ impl AtLife {
                 if need_cnma {
                     let _ = self.at.cmd("AT+CNMA").await;
                 }
-                return;
+                return false;
             }
         };
+        let mut kept = true;
         match pdu::decode(tpdu) {
             Ok(pdu::Tpdu::Deliver(m)) => {
                 let ts = now();
@@ -1617,7 +1622,10 @@ impl AtLife {
                             d.bus.message_received(id, &peer);
                         }
                     }
-                    Err(e) => log(format!("storing SMS: {e}")),
+                    Err(e) => {
+                        log(format!("storing SMS: {e}"));
+                        kept = false;
+                    }
                 }
             }
             Ok(pdu::Tpdu::StatusReport(r)) => {
@@ -1635,13 +1643,17 @@ impl AtLife {
             Ok(pdu::Tpdu::PortData(p)) => {
                 crate::daemon::port_data(&mut d.store.lock().unwrap(), tpdu, &p, now())
             }
-            Err(e) => log(format!("undecodable SMS PDU: {e}")),
+            Err(e) => {
+                log(format!("undecodable SMS PDU: {e}"));
+                kept = false;
+            }
         }
         // Phase 2+ (+CSMS: 1) requires RP-ACK after +CMT / +CDS so the network
         // does not redeliver the message.
         if need_cnma {
             let _ = self.at.cmd("AT+CNMA").await;
         }
+        kept
     }
 
     async fn send_sms(&self, d: &Daemon<'_>, id: u64) {
