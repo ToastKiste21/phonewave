@@ -34,6 +34,16 @@ fn proxy() -> zbus::Result<zbus::blocking::Proxy<'static>> {
     zbus::blocking::Proxy::new_owned(connection, NAME, PATH, INTERFACE)
 }
 
+/// Whether braun is on the bus now. Asking does not start it.
+pub fn running() -> bool {
+    let owned = || -> zbus::Result<bool> {
+        let connection = zbus::blocking::Connection::system()?;
+        let name = zbus::names::BusName::try_from(NAME)?;
+        Ok(zbus::blocking::fdo::DBusProxy::new(&connection)?.name_has_owner(name)?)
+    };
+    owned().unwrap_or(false)
+}
+
 /// The cameras braun offers.
 pub fn cameras() -> zbus::Result<Vec<Info>> {
     let cameras: Vec<HashMap<String, OwnedValue>> = proxy()?.get_property("Cameras")?;
