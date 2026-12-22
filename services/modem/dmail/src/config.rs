@@ -80,6 +80,13 @@ pub struct AtConfig {
     /// read, at most once until it answered again; a PUK never goes in.
     #[serde(default)]
     pub strict_sim: bool,
+    /// Each start of the modem leaves the radio in airplane mode
+    /// (`AT+CFUN=4`) and reads the SIM there, so its PIN can go in first.
+    /// The radio goes on for the saved choice once the SIM is ready, and
+    /// counts as on only once `AT+CFUN?` confirms it. A radio that does not
+    /// go on stays off until it is asked for again.
+    #[serde(default)]
+    pub radio_after_pin: bool,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
@@ -487,7 +494,7 @@ ims_apn = "VZWIMS"
         assert_eq!(at.radio_timeout, None);
         assert_eq!(at.attach_apn, None);
         assert!(!at.keep_modem_settings && !at.keep_sim_messages);
-        assert!(!at.strict_sim);
+        assert!(!at.strict_sim && !at.radio_after_pin);
     }
 
     #[test]

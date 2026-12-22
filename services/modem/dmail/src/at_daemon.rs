@@ -304,6 +304,17 @@ async fn radio_up(at: &AtClient, cfg: &AtConfig) -> Result<(), String> {
         .map(|_| ())
 }
 
+/// With `radio_after_pin`, at the start of a life, from `AT+CFUN?` and the
+/// saved wish: whether the radio counts as on, and whether to send
+/// `AT+CFUN=4`. A radio that is on stays on only if the user wants it;
+/// anything but 1 or 4, an error included, becomes airplane mode. The radio
+/// is never turned on here.
+fn startup_radio(cfun: Option<&[String]>, wish: bool) -> (bool, bool) {
+    let is = |want| cfun.is_some_and(|l| has_field(l, want));
+    let on = wish && is("1");
+    (on, !on && !is("4"))
+}
+
 /// A command without its parameters.
 fn bare(cmd: &str) -> &str {
     if cmd.starts_with("ATD") {
@@ -1018,6 +1029,16 @@ struct AtLife {
     props: ModemProps,
     imsi: Option<String>,
     rat_configured: bool,
+    /// With `radio_after_pin`: `AT+CFUN=1` confirmed in this life. The saved
+    /// wish is `settings.radio_enabled`: the radio follows it once the SIM
+    /// is ready.
+    radio_on: bool,
+    /// With `radio_after_pin`: why the radio did not go on for the wish.
+    /// Until the user asks again, it stays off and `RadioPowered` is false.
+    radio_error: Option<String>,
+    /// With `radio_after_pin` and the radio off: the SIM was read since it
+    /// last changed.
+    sim_read: bool,
     /// With `strict_sim`: an `AT+CPIN=` whose outcome nobody knows, or tries
     /// left that could not be read: no PIN goes to the SIM until it answered
     /// both cleanly. Kept across lives: a modem that stopped answering
@@ -1164,9 +1185,23 @@ async fn life(
         }
     }
 
-    // Bring RF online (or off if airplane mode was saved). A radio the
+    // With radio_after_pin, off is airplane mode (4), not the 0 a modem
+    // starts with: MD6297 reads the SIM only after its first AT+CFUN. The
+    // radio itself never goes on here: refresh_modem turns it on for the
+    // saved wish once the SIM is ready, which with a PIN is after the user
+    // entered it.
+    let mut radio_on = false;
+    if cfg.radio_after_pin {
+        let cfun = at.cmd("AT+CFUN?").await.ok();
+        let (on, airplane) = startup_radio(cfun.as_deref(), d.settings.radio_enabled);
+        radio_on = on;
+        if airplane && let Err(e) = at.cmd_timeout("AT+CFUN=4", radio_timeout(cfg)).await {
+            log(format!("AT+CFUN=4: {e}"));
+        }
+    }
+    // Else bring RF online (or off if airplane mode was saved). A radio the
     // device file does not clear stays off until it is asked for again.
-    if let Ok(lines) = at.cmd("AT+CFUN?").await {
+    else if let Ok(lines) = at.cmd("AT+CFUN?").await {
         let is_on = lines.iter().any(|l| l.contains("+CFUN: 1"));
         if d.settings.radio_enabled && !is_on {
             match radio_cleared(&at, cfg).await {
@@ -1188,7 +1223,7 @@ async fn life(
     }
 
     props.radio_powered = d.settings.radio_enabled;
-    props.state = if d.settings.radio_enabled {
+    props.state = if d.settings.radio_enabled || cfg.radio_after_pin {
         "starting"
     } else {
         "off"
@@ -1201,6 +1236,9 @@ async fn life(
         props,
         imsi: None,
         rat_configured: false,
+        radio_on,
+        radio_error: None,
+        sim_read: false,
         pin_blocked,
         sim_unclear: false,
         damper: Damper::default(),
@@ -1289,9 +1327,15 @@ async fn life(
             }
             Ev::Tick => {
                 poll_at = Instant::now() + POLL_INTERVAL;
-                if d.settings.radio_enabled && !gate_open(&st.cfg) {
+                if st.radio(d) && !gate_open(&st.cfg) {
                     log("the radio is no longer cleared for use: turning it off");
-                    d.settings.radio_enabled = false;
+                    if st.cfg.radio_after_pin {
+                        st.radio_on = false;
+                        st.radio_error = Some("the radio is not cleared for use".into());
+                        st.sim_read = false;
+                    } else {
+                        d.settings.radio_enabled = false;
+                    }
                     st.disconnect_data(d, "off").await;
                     if let Err(e) = st.at.cmd_timeout("AT+CFUN=4", radio_timeout(&st.cfg)).await {
                         log(format!("AT+CFUN=4: {e}"));
@@ -1325,9 +1369,40 @@ impl AtLife {
     /// Reads the modem and publishes what it says. `fresh`: right after a
     /// PIN, when what the SIM says counts at once.
     async fn refresh(&mut self, d: &Daemon<'_>, fresh: bool) {
-        self.props.radio_powered = d.settings.radio_enabled;
-        if !d.settings.radio_enabled {
-            self.props.state = "off".into();
+        let wish = d.settings.radio_enabled;
+        self.props.radio_powered = wish && self.radio_error.is_none();
+        if self.cfg.radio_after_pin && !self.radio_on && !self.sim_read {
+            // The SIM answers in airplane mode too: its PIN can go in first.
+            let Some(seen) = self.read_sim_lock(fresh).await else {
+                return;
+            };
+            self.sim_read = seen != SimSeen::Unclear;
+            self.props.state = match seen {
+                SimSeen::Absent => "no-sim",
+                SimSeen::Locked => "locked",
+                SimSeen::Ready | SimSeen::Unclear if !wish => "off",
+                SimSeen::Ready if self.radio_error.is_some() => "off",
+                SimSeen::Ready => "searching",
+                SimSeen::Unclear => "starting",
+            }
+            .into();
+            if seen == SimSeen::Absent {
+                self.props.pin_retries = 0;
+            }
+            if self.props.state == "searching" {
+                // The SIM is ready and the user wants the radio: once.
+                d.bus.publish_modem(&self.props);
+                let _ = self.turn_radio_on().await;
+                self.props.radio_powered = wish && self.radio_error.is_none();
+                if self.radio_error.is_some() {
+                    self.props.state = "off".into();
+                }
+            }
+        }
+        if !self.radio(d) {
+            if !self.cfg.radio_after_pin {
+                self.props.state = "off".into();
+            }
             self.props.technology = "none".into();
             self.props.signal = 0;
             self.props.operator.clear();
@@ -1506,6 +1581,54 @@ impl AtLife {
         d.bus.publish_modem(&self.props);
     }
 
+    /// Whether the radio is on: with `radio_after_pin` what `AT+CFUN=1`
+    /// confirmed, else the saved wish, as dmail always took it.
+    fn radio(&self, d: &Daemon<'_>) -> bool {
+        if self.cfg.radio_after_pin {
+            self.radio_on
+        } else {
+            d.settings.radio_enabled
+        }
+    }
+
+    /// With `radio_after_pin`: `AT+CFUN=1` for the user's wish, confirmed
+    /// with `AT+CFUN?`. When that fails, back to airplane mode and no new try
+    /// until the user asks: a modem that refuses must not be asked every few
+    /// seconds.
+    async fn turn_radio_on(&mut self) -> Result<(), String> {
+        let r = async {
+            radio_cleared(&self.at, &self.cfg).await?;
+            radio_up(&self.at, &self.cfg).await?;
+            if !has_field(&self.at.cmd("AT+CFUN?").await?, "1") {
+                return Err("the modem did not confirm its radio on".to_string());
+            }
+            Ok(())
+        }
+        .await;
+        match r {
+            Ok(()) => {
+                log("radio on (AT+CFUN=1 confirmed)");
+                self.radio_on = true;
+                self.radio_error = None;
+                self.sim_read = false;
+                Ok(())
+            }
+            Err(e) => {
+                log(format!("radio stays off until asked again: {e}"));
+                if let Err(e) = self
+                    .at
+                    .cmd_timeout("AT+CFUN=4", radio_timeout(&self.cfg))
+                    .await
+                {
+                    log(format!("AT+CFUN=4: {e}"));
+                }
+                self.radio_on = false;
+                self.radio_error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
     /// Whether a SIM is in, from `AT+ESIMS?`. Without `strict_sim` as dmail
     /// always read it: an answer without a 1 is no SIM, an error is a SIM.
     /// With it None where the modem cannot tell.
@@ -1546,6 +1669,7 @@ impl AtLife {
         };
         if self.cfg.strict_sim && !self.damper.judge(seen, fresh) {
             self.props.pin_retries = retries;
+            self.sim_read = false;
             log(format!(
                 "SIM {} once, waiting for the next read to say the same",
                 seen.name()
@@ -1722,7 +1846,7 @@ impl AtLife {
     }
 
     async fn maybe_connect_data(&mut self, d: &Daemon<'_>) {
-        if !d.settings.data_enabled || !d.settings.radio_enabled {
+        if !d.settings.data_enabled || !self.radio(d) {
             if self.session.is_some() {
                 self.disconnect_data(d, "off").await;
             }
@@ -1999,6 +2123,7 @@ impl AtLife {
                     || line.starts_with("+ESIMIND:")
                     || (self.cfg.strict_sim && line.starts_with("+ESIMS:"))
                 {
+                    self.sim_read = false;
                     self.refresh_modem(d).await;
                     self.maybe_connect_data(d).await;
                 }
@@ -2188,6 +2313,7 @@ impl AtLife {
     async fn on_command(&mut self, d: &mut Daemon<'_>, cmd: Command) -> Option<End> {
         match cmd {
             Command::UnlockPin(pin, reply) if self.cfg.strict_sim => {
+                self.sim_read = false;
                 let r = self.unlock_pin(&pin).await;
                 let ok = r.is_ok();
                 let _ = reply.try_send(r);
@@ -2208,6 +2334,7 @@ impl AtLife {
                 self.maybe_connect_data(d).await;
             }
             Command::UnlockPin(pin, reply) => {
+                self.sim_read = false;
                 let res = self
                     .at
                     .cmd_timeout(&format!(r#"AT+CPIN="{pin}""#), Duration::from_secs(10))
@@ -2247,6 +2374,35 @@ impl AtLife {
                 self.retry_at = None;
                 self.maybe_connect_data(d).await;
             }
+            Command::SetRadioPower(powered, reply) if self.cfg.radio_after_pin => {
+                // The wish is saved either way. On, the radio follows it now
+                // if the SIM is ready, else once it is (after the PIN).
+                self.sim_read = false;
+                self.radio_error = None;
+                d.settings.radio_enabled = powered;
+                let _ = config::save(&d.state_dir, config::RADIO_ENABLED, powered.into());
+                if !powered {
+                    self.retry_at = None;
+                    self.disconnect_data(d, "off").await;
+                    let r = self
+                        .at
+                        .cmd_timeout("AT+CFUN=4", radio_timeout(&self.cfg))
+                        .await
+                        .map(|_| ())
+                        .map_err(Error::Failed);
+                    self.radio_on = false;
+                    self.refresh_modem(d).await;
+                    let _ = reply.try_send(r);
+                } else {
+                    self.refresh_modem(d).await;
+                    let r = match &self.radio_error {
+                        Some(e) => Err(Error::Failed(e.clone())),
+                        None => Ok(()),
+                    };
+                    let _ = reply.try_send(r);
+                    self.maybe_connect_data(d).await;
+                }
+            }
             Command::SetRadioPower(powered, reply) => {
                 if powered && let Err(e) = radio_cleared(&self.at, &self.cfg).await {
                     log(&e);
@@ -2273,6 +2429,27 @@ impl AtLife {
                     self.refresh_modem(d).await;
                     self.maybe_connect_data(d).await;
                 }
+            }
+            Command::RestartRadio(reply) if self.cfg.radio_after_pin => {
+                if !self.radio_on {
+                    let _ = reply.try_send(Err(Error::NotReady("the radio is off".into())));
+                    return None;
+                }
+                if !self.calls.is_empty() {
+                    let _ = reply.try_send(Err(Error::Failed("call in progress".into())));
+                    return None;
+                }
+                self.disconnect_data(d, "disconnected").await;
+                let _ = self
+                    .at
+                    .cmd_timeout("AT+CFUN=4", radio_timeout(&self.cfg))
+                    .await;
+                self.radio_on = false;
+                Timer::after(RADIO_OFF).await;
+                let r = self.turn_radio_on().await;
+                let _ = reply.try_send(r.map_err(Error::Failed));
+                self.refresh_modem(d).await;
+                self.maybe_connect_data(d).await;
             }
             Command::RestartRadio(reply) => {
                 if !d.settings.radio_enabled {
@@ -2454,6 +2631,23 @@ mod tests {
         let parts = pdu::encode_submit("+393518513652", "test", 1, false).unwrap();
         assert_eq!(parts[0][0], 0x00);
         assert!(parts[0].len() > 1);
+    }
+
+    #[test]
+    fn radio_at_the_start_of_a_life() {
+        let l = |v: &str| vec![format!("+CFUN: {v}")];
+        // The modem comes up with 0: airplane mode, never the radio.
+        assert_eq!(startup_radio(Some(&l("0")), true), (false, true));
+        assert_eq!(startup_radio(Some(&l("0")), false), (false, true));
+        assert_eq!(startup_radio(Some(&l("4")), true), (false, false));
+        // A later life finds the radio on: it stays on only for the wish.
+        assert_eq!(startup_radio(Some(&l("1")), true), (true, false));
+        assert_eq!(startup_radio(Some(&l("1")), false), (false, true));
+        assert_eq!(startup_radio(None, true), (false, true));
+        assert_eq!(
+            startup_radio(Some(&["+CFUN: 7".into()]), true),
+            (false, true)
+        );
     }
 
     #[test]
