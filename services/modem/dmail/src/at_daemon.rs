@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
@@ -44,6 +45,8 @@ const UE_MODE: &str = "AT+CEMODE=2";
 const RADIO_OFF: Duration = Duration::from_secs(2);
 /// For `AT+CFUN`, unless the device file says otherwise.
 const RADIO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Up to here for the SIM's answer to `AT+CPIN=`.
+const PIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MTU: u32 = 1416;
 
 fn log(what: impl std::fmt::Display) {
@@ -747,6 +750,64 @@ fn parse_cnum(lines: &[String]) -> Option<String> {
     None
 }
 
+/// What `AT+CPIN?` says, word for word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cpin {
+    Ready,
+    Pin,
+    Puk,
+    /// PIN2, PUK2, PH-SIM, PH-NET and the like.
+    Other,
+}
+
+fn parse_cpin(lines: &[String]) -> Option<Cpin> {
+    let v = lines.iter().find_map(|l| l.strip_prefix("+CPIN:"))?.trim();
+    Some(match v {
+        "READY" => Cpin::Ready,
+        "SIM PIN" => Cpin::Pin,
+        "SIM PUK" => Cpin::Puk,
+        _ => Cpin::Other,
+    })
+}
+
+/// The SIM's lock as published: `locked` with the PIN's tries left, or with
+/// 0 for the PUK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lock {
+    Free,
+    Pin(u32),
+    Puk,
+}
+
+/// With `strict_sim`: the lock, where `AT+CPIN?` and the tries left say it
+/// clearly. A PIN without a readable count, or with none left, is unclear.
+fn lock_of(cpin: Option<Cpin>, tries: Option<u32>) -> Option<Lock> {
+    match cpin? {
+        Cpin::Ready => Some(Lock::Free),
+        Cpin::Pin => tries.filter(|&n| n >= 1).map(Lock::Pin),
+        Cpin::Puk => Some(Lock::Puk),
+        Cpin::Other => None,
+    }
+}
+
+enum PinFailure {
+    /// The SIM says the PIN is wrong.
+    Wrong,
+    /// The modem refused the entry for another reason.
+    Refused,
+    /// No answer: whether the SIM took the PIN is unknown.
+    Unknown,
+}
+
+fn pin_failure(e: &str) -> PinFailure {
+    match e.strip_prefix("+CME ERROR:").map(str::trim) {
+        Some("16" | "incorrect password") => PinFailure::Wrong,
+        Some(_) => PinFailure::Refused,
+        None if e == "ERROR" => PinFailure::Refused,
+        None => PinFailure::Unknown,
+    }
+}
+
 fn parse_epinc(lines: &[String]) -> Option<u32> {
     for l in lines {
         if let Some(rest) = l.strip_prefix("+EPINC:")
@@ -896,6 +957,13 @@ struct AtLife {
     props: ModemProps,
     imsi: Option<String>,
     rat_configured: bool,
+    /// With `strict_sim`: an `AT+CPIN=` whose outcome nobody knows, or tries
+    /// left that could not be read: no PIN goes to the SIM until it answered
+    /// both cleanly. Kept across lives: a modem that stopped answering
+    /// starts a new one.
+    pin_blocked: Rc<Cell<bool>>,
+    /// The SIM's last answer was unclear, and the journal said so.
+    sim_unclear: bool,
     pending_urcs: VecDeque<Urc>,
     session: Option<DataSession>,
     dns_default: Option<bool>,
@@ -934,8 +1002,9 @@ pub async fn run(mut d: Daemon<'_>) -> Result<(), String> {
         .update_location(|p| *p = LocationProps::with_state("unavailable"));
 
     let mut crashes = VecDeque::new();
+    let pin_blocked = Rc::new(Cell::new(false));
     loop {
-        match life(&mut d, &cfg).await {
+        match life(&mut d, &cfg, pin_blocked.clone()).await {
             Ok(End::Stop) => return Ok(()),
             Ok(End::Restart) => {
                 log("restarting modem backend as asked");
@@ -979,7 +1048,11 @@ pub async fn run(mut d: Daemon<'_>) -> Result<(), String> {
     }
 }
 
-async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
+async fn life(
+    d: &mut Daemon<'_>,
+    cfg: &AtConfig,
+    pin_blocked: Rc<Cell<bool>>,
+) -> Result<End, String> {
     let mut props = ModemProps::starting(d.settings.sim_slot);
     d.bus.publish_modem(&props);
     d.bus.update_data(|p| {
@@ -1065,6 +1138,8 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         props,
         imsi: None,
         rat_configured: false,
+        pin_blocked,
+        sim_unclear: false,
         pending_urcs: VecDeque::new(),
         session: None,
         dns_default: None,
@@ -1221,26 +1296,26 @@ impl AtLife {
             return;
         }
 
-        let cpin = self.at.cmd("AT+CPIN?").await.ok();
-        let pin_line = cpin
-            .as_ref()
-            .and_then(|ls| ls.iter().find(|l| l.starts_with("+CPIN:")));
-
-        if let Some(l) = pin_line {
-            if l.contains("SIM PIN") || l.contains("SIM PUK") {
+        match self.read_lock().await {
+            Some(Lock::Free) => self.sim_unclear = false,
+            Some(Lock::Pin(_) | Lock::Puk) => {
+                self.sim_unclear = false;
                 self.props.state = "locked".into();
                 self.props.attached = false;
-                if let Ok(ep) = self.at.cmd("AT+EPINC?").await
-                    && let Some(r) = parse_epinc(&ep)
-                {
-                    self.props.pin_retries = r;
+                d.bus.publish_modem(&self.props);
+                return;
+            }
+            None => {
+                if !self.sim_unclear {
+                    log("the SIM's answer is unclear: checking again on the next poll");
+                    self.sim_unclear = true;
                 }
+                self.props.state = "searching".into();
+                self.props.attached = false;
                 d.bus.publish_modem(&self.props);
                 return;
             }
         }
-
-        self.props.pin_retries = 0;
 
         // Read IMSI, own number, and drain any stored SMS once after SIM ready
         if self.imsi.is_none() {
@@ -1366,6 +1441,126 @@ impl AtLife {
         }
 
         d.bus.publish_modem(&self.props);
+    }
+
+    /// Whether the SIM waits for its PIN, with the tries left, or its PUK,
+    /// and sets the tries left that Modem1 shows.
+    ///
+    /// Without `strict_sim`, any PIN or PUK prompt is locked and anything
+    /// else, an error included, is open. With it, only what the SIM says
+    /// clearly counts; None is unclear: the modem cannot tell yet, the SIM
+    /// asks for something else (PIN2, PUK2, a SIM or network lock), or it
+    /// asks for its PIN with no readable count, as a stale count is never
+    /// published.
+    async fn read_lock(&mut self) -> Option<Lock> {
+        if !self.cfg.strict_sim {
+            let lines = self.at.cmd("AT+CPIN?").await.ok();
+            let line = lines
+                .as_ref()
+                .and_then(|ls| ls.iter().find(|l| l.starts_with("+CPIN:")));
+            let puk = line.is_some_and(|l| l.contains("SIM PUK"));
+            if !line.is_some_and(|l| l.contains("SIM PIN") || puk) {
+                self.props.pin_retries = 0;
+                return Some(Lock::Free);
+            }
+            if let Ok(ep) = self.at.cmd("AT+EPINC?").await
+                && let Some(r) = parse_epinc(&ep)
+            {
+                self.props.pin_retries = r;
+            }
+            return Some(if puk {
+                Lock::Puk
+            } else {
+                Lock::Pin(self.props.pin_retries)
+            });
+        }
+        let cpin = self
+            .at
+            .cmd("AT+CPIN?")
+            .await
+            .ok()
+            .and_then(|l| parse_cpin(&l));
+        let tries = match cpin {
+            Some(Cpin::Pin) => self
+                .at
+                .cmd("AT+EPINC?")
+                .await
+                .ok()
+                .and_then(|l| parse_epinc(&l)),
+            _ => None,
+        };
+        let lock = lock_of(cpin, tries);
+        match lock {
+            Some(Lock::Free | Lock::Puk) => self.props.pin_retries = 0,
+            Some(Lock::Pin(n)) => self.props.pin_retries = n,
+            None => {}
+        }
+        if lock.is_some() {
+            self.pin_blocked.set(false);
+        }
+        lock
+    }
+
+    /// With `strict_sim`: one `AT+CPIN=` with the PIN the user typed, only
+    /// while the SIM asks for exactly its PIN and has tries left. Never
+    /// repeated, stored or logged; a PUK never goes in.
+    async fn unlock_pin(&mut self, pin: &str) -> Result<(), Error> {
+        if self.pin_blocked.get() {
+            return Err(Error::NotReady(
+                "the SIM has not answered clearly since the last PIN".into(),
+            ));
+        }
+        let cpin = self.at.cmd("AT+CPIN?").await.ok();
+        match cpin.and_then(|l| parse_cpin(&l)) {
+            Some(Cpin::Pin) => {}
+            Some(Cpin::Puk) => {
+                return Err(Error::NotSupported(
+                    "the SIM asks for its PUK, which dmail does not enter".into(),
+                ));
+            }
+            Some(Cpin::Ready) => return Err(Error::NotReady("the SIM is not locked".into())),
+            _ => {
+                return Err(Error::NotReady(
+                    "the SIM does not ask for its PIN now".into(),
+                ));
+            }
+        }
+        let epinc = self.at.cmd("AT+EPINC?").await.ok();
+        match epinc.and_then(|l| parse_epinc(&l)) {
+            Some(n @ 1..) => self.props.pin_retries = n,
+            _ => {
+                return Err(Error::NotReady(
+                    "the SIM's tries left cannot be read".into(),
+                ));
+            }
+        }
+        let res = self
+            .at
+            .cmd_timeout(&format!(r#"AT+CPIN="{pin}""#), PIN_TIMEOUT)
+            .await;
+        match res {
+            Ok(_) => {
+                log("PIN accepted");
+                Ok(())
+            }
+            Err(e) => match pin_failure(&e) {
+                PinFailure::Wrong => {
+                    log("PIN refused as wrong");
+                    Err(Error::WrongPin("wrong PIN".into()))
+                }
+                PinFailure::Refused => {
+                    log(format!("PIN entry refused: {e}"));
+                    Err(Error::Failed(format!("the SIM refused the PIN entry: {e}")))
+                }
+                PinFailure::Unknown => {
+                    self.pin_blocked.set(true);
+                    log(format!(
+                        "PIN entry without outcome ({e}): no PIN until the SIM answers"
+                    ));
+                    Err(Error::Failed("the SIM did not answer the PIN entry".into()))
+                }
+            },
+        }
     }
 
     async fn drain_stored_sms(&self, d: &Daemon<'_>) {
@@ -1879,6 +2074,23 @@ impl AtLife {
 
     async fn on_command(&mut self, d: &mut Daemon<'_>, cmd: Command) -> Option<End> {
         match cmd {
+            Command::UnlockPin(pin, reply) if self.cfg.strict_sim => {
+                let r = self.unlock_pin(&pin).await;
+                let ok = r.is_ok();
+                let _ = reply.try_send(r);
+                if ok {
+                    Timer::after(Duration::from_millis(800)).await;
+                } else {
+                    // The tries left come from the SIM, never from counting.
+                    let epinc = self.at.cmd("AT+EPINC?").await.ok();
+                    match epinc.and_then(|l| parse_epinc(&l)) {
+                        Some(n) => self.props.pin_retries = n,
+                        None => self.pin_blocked.set(true),
+                    }
+                }
+                self.refresh_modem(d).await;
+                self.maybe_connect_data(d).await;
+            }
             Command::UnlockPin(pin, reply) => {
                 let res = self
                     .at
@@ -2147,6 +2359,41 @@ mod tests {
         assert!(!gate_open(&cfg) && gate_open(&AtConfig::default()));
         fs::write(&gate, "").unwrap();
         assert!(gate_open(&cfg));
+    }
+
+    #[test]
+    fn reads_the_sim_lock_exactly() {
+        let l = |v: &str| vec![format!("+CPIN: {v}")];
+        assert_eq!(parse_cpin(&l("READY")), Some(Cpin::Ready));
+        assert_eq!(parse_cpin(&l("SIM PIN")), Some(Cpin::Pin));
+        assert_eq!(parse_cpin(&l("SIM PUK")), Some(Cpin::Puk));
+        for other in ["SIM PIN2", "SIM PUK2", "PH-SIM PIN", "PH-NET PIN", ""] {
+            assert_eq!(parse_cpin(&l(other)), Some(Cpin::Other), "{other}");
+        }
+        assert_eq!(parse_cpin(&["OK".into()]), None);
+        assert_eq!(lock_of(Some(Cpin::Pin), Some(3)), Some(Lock::Pin(3)));
+        // A PIN without a count, or with none left, is unclear: no stale
+        // number goes out, and no PIN goes in.
+        assert_eq!(lock_of(Some(Cpin::Pin), None), None);
+        assert_eq!(lock_of(Some(Cpin::Pin), Some(0)), None);
+        assert_eq!(lock_of(Some(Cpin::Puk), None), Some(Lock::Puk));
+        assert_eq!(lock_of(Some(Cpin::Ready), None), Some(Lock::Free));
+        assert_eq!(lock_of(Some(Cpin::Other), Some(3)), None);
+        assert_eq!(lock_of(None, Some(3)), None);
+        assert_eq!(parse_epinc(&["+EPINC: 2, 3, 10, 10".into()]), Some(2));
+        assert_eq!(parse_epinc(&["+EPINC: x".into()]), None);
+    }
+
+    #[test]
+    fn sorts_pin_failures() {
+        let wrong = |e| matches!(pin_failure(e), PinFailure::Wrong);
+        let refused = |e| matches!(pin_failure(e), PinFailure::Refused);
+        let unknown = |e| matches!(pin_failure(e), PinFailure::Unknown);
+        assert!(wrong("+CME ERROR: incorrect password") && wrong("+CME ERROR: 16"));
+        assert!(refused("+CME ERROR: SIM busy") && refused("+CME ERROR: 12"));
+        assert!(refused("ERROR"));
+        assert!(unknown("timeout waiting for AT+CPIN") && unknown("AT reader closed"));
+        assert!(unknown("write AT+CPIN: broken pipe"));
     }
 
     #[test]

@@ -75,6 +75,11 @@ pub struct AtConfig {
     /// that come in are still delivered as they arrive.
     #[serde(default)]
     pub keep_sim_messages: bool,
+    /// Believe the SIM only where it answers clearly. A PIN goes in only
+    /// while the SIM asks for exactly its PIN and its tries left can be
+    /// read, at most once until it answered again; a PUK never goes in.
+    #[serde(default)]
+    pub strict_sim: bool,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
@@ -482,6 +487,7 @@ ims_apn = "VZWIMS"
         assert_eq!(at.radio_timeout, None);
         assert_eq!(at.attach_apn, None);
         assert!(!at.keep_modem_settings && !at.keep_sim_messages);
+        assert!(!at.strict_sim);
     }
 
     #[test]
