@@ -36,6 +36,9 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const ROUTE_METRIC: u32 = 10000;
 const FIRST_RETRY: Duration = Duration::from_secs(2);
 const LAST_RETRY: Duration = Duration::from_secs(60);
+/// SMS come as PDUs and at once. The modem may refuse these before the SIM is
+/// open, so they go out again once it is.
+const SMS_SETUP: [&str; 2] = ["AT+CMGF=0", "AT+CNMI=2,2,0,1,0"];
 const RADIO_OFF: Duration = Duration::from_secs(2);
 const DEFAULT_MTU: u32 = 1416;
 
@@ -534,9 +537,11 @@ fn parse_cesq(lines: &[String]) -> Option<u8> {
             {
                 return Some(dbm_to_percent(-140 + rsrp as i32, -140, -98));
             }
-            // 5G NR SS-RSRP: 0..=126 -> -156 + val dBm (255 = unknown)
+            // 5G NR SS-RSRP: 0..=125 -> -156 + val dBm (255 = unknown). 126,
+            // -31 dBm or more, is what MD6297 says where there is no 5G cell
+            // at all; no phone reads that much.
             if let Some(ss_rsrp) = parts.get(7).and_then(|s| s.parse::<u32>().ok())
-                && ss_rsrp <= 126
+                && ss_rsrp <= 125
             {
                 return Some(dbm_to_percent(-156 + ss_rsrp as i32, -140, -98));
             }
@@ -950,8 +955,8 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         "AT+CREG=2",
         "AT+CEREG=2",
         "AT+C5GREG=2",
-        "AT+CMGF=0",
-        "AT+CNMI=2,2,0,1,0",
+        SMS_SETUP[0],
+        SMS_SETUP[1],
         "AT+CLIP=1",
         "AT+COPS=3,0",
     ] {
@@ -1173,6 +1178,11 @@ impl AtLife {
             {
                 self.props.number = num;
             }
+            for setup in SMS_SETUP {
+                if let Err(e) = self.at.cmd(setup).await {
+                    log(format!("{setup}: {e}"));
+                }
+            }
             self.drain_stored_sms(d).await;
         }
 
@@ -1326,6 +1336,12 @@ impl AtLife {
         }
         if self.props.state != "registered" {
             return;
+        }
+
+        // Nothing to activate for where the driver has no data path.
+        if netlink::index(&self.cfg.interface).is_err() {
+            let reason = format!("no {}: the data path is off", self.cfg.interface);
+            return self.schedule_retry(d, &reason);
         }
 
         let apn_name = self.pick_apn();
@@ -1984,6 +2000,9 @@ mod tests {
         // +CESQ: unknown (2G fallback to +CSQ)
         let cesq_none = vec!["+CESQ: 20,0,255,255,255,255,255,255,255".to_string()];
         assert_eq!(parse_cesq(&cesq_none), None);
+        // +CESQ: no cell, with MD6297's 126 in the 5G field
+        let cesq_off = vec!["+CESQ: 99,99,255,255,255,255,255,126,255".to_string()];
+        assert_eq!(parse_cesq(&cesq_off), None);
 
         // +ERAT
         let erat = vec!["+ERAT: 13,0,22,0,0".to_string()];
