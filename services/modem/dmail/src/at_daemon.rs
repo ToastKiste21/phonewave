@@ -315,6 +315,28 @@ fn startup_radio(cfun: Option<&[String]>, wish: bool) -> (bool, bool) {
     (on, !on && !is("4"))
 }
 
+/// The journal's line for a modem state.
+fn state_line(p: &ModemProps, wish: bool, on: bool, sim: &str) -> String {
+    let onoff = |b| if b { "on" } else { "off" };
+    format!(
+        "now {} ({}), radio wanted {} and {}, SIM {sim}, PIN tries {}",
+        p.state,
+        p.technology,
+        onoff(wish),
+        onoff(on),
+        p.pin_retries
+    )
+}
+
+/// The values of a `+ESIMS:` report, if it is only small numbers.
+fn esims_values(line: &str) -> Option<&str> {
+    let v = line.strip_prefix("+ESIMS:")?.trim();
+    let small = v.len() <= 12
+        && v.bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b == b' ');
+    (!v.is_empty() && small).then_some(v)
+}
+
 /// A command without its parameters.
 fn bare(cmd: &str) -> &str {
     if cmd.starts_with("ATD") {
@@ -1048,6 +1070,10 @@ struct AtLife {
     sim_unclear: bool,
     /// With `strict_sim`: holds back a SIM that flickers.
     damper: Damper,
+    /// What the SIM said last, for the journal.
+    sim_said: &'static str,
+    /// The last state line in the journal.
+    told: String,
     pending_urcs: VecDeque<Urc>,
     session: Option<DataSession>,
     dns_default: Option<bool>,
@@ -1190,18 +1216,27 @@ async fn life(
     // radio itself never goes on here: refresh_modem turns it on for the
     // saved wish once the SIM is ready, which with a PIN is after the user
     // entered it.
+    let cfun = at.cmd("AT+CFUN?").await.ok();
+    log(format!(
+        "radio at the start: {}",
+        cfun.as_deref()
+            .and_then(|l| l.iter().find_map(|l| l.strip_prefix("+CFUN:")))
+            .map_or("unreadable", str::trim)
+    ));
     let mut radio_on = false;
     if cfg.radio_after_pin {
-        let cfun = at.cmd("AT+CFUN?").await.ok();
         let (on, airplane) = startup_radio(cfun.as_deref(), d.settings.radio_enabled);
         radio_on = on;
-        if airplane && let Err(e) = at.cmd_timeout("AT+CFUN=4", radio_timeout(cfg)).await {
-            log(format!("AT+CFUN=4: {e}"));
+        if airplane {
+            match at.cmd_timeout("AT+CFUN=4", radio_timeout(cfg)).await {
+                Ok(_) => log("airplane mode (AT+CFUN=4)"),
+                Err(e) => log(format!("AT+CFUN=4: {e}")),
+            }
         }
     }
     // Else bring RF online (or off if airplane mode was saved). A radio the
     // device file does not clear stays off until it is asked for again.
-    else if let Ok(lines) = at.cmd("AT+CFUN?").await {
+    else if let Some(lines) = cfun {
         let is_on = lines.iter().any(|l| l.contains("+CFUN: 1"));
         if d.settings.radio_enabled && !is_on {
             match radio_cleared(&at, cfg).await {
@@ -1242,6 +1277,8 @@ async fn life(
         pin_blocked,
         sim_unclear: false,
         damper: Damper::default(),
+        sim_said: "unread",
+        told: String::new(),
         pending_urcs: VecDeque::new(),
         session: None,
         dns_default: None,
@@ -1391,7 +1428,7 @@ impl AtLife {
             }
             if self.props.state == "searching" {
                 // The SIM is ready and the user wants the radio: once.
-                d.bus.publish_modem(&self.props);
+                self.publish(d);
                 let _ = self.turn_radio_on().await;
                 self.props.radio_powered = wish && self.radio_error.is_none();
                 if self.radio_error.is_some() {
@@ -1408,7 +1445,7 @@ impl AtLife {
             self.props.operator.clear();
             self.props.roaming = false;
             self.props.attached = false;
-            d.bus.publish_modem(&self.props);
+            self.publish(d);
             return;
         }
         // 1. SIM presence & PIN state
@@ -1422,7 +1459,7 @@ impl AtLife {
             }
             self.props.state = "searching".into();
             self.props.attached = false;
-            d.bus.publish_modem(&self.props);
+            self.publish(d);
             return;
         }
         self.sim_unclear = false;
@@ -1437,7 +1474,7 @@ impl AtLife {
             self.props.number.clear();
             self.imsi = None;
             self.rat_configured = false;
-            d.bus.publish_modem(&self.props);
+            self.publish(d);
             if self.session.is_some() {
                 self.disconnect_data(d, "disconnected").await;
             }
@@ -1451,7 +1488,7 @@ impl AtLife {
             if self.cfg.strict_sim && self.session.is_some() {
                 self.disconnect_data(d, "disconnected").await;
             }
-            d.bus.publish_modem(&self.props);
+            self.publish(d);
             return;
         }
 
@@ -1578,6 +1615,23 @@ impl AtLife {
             self.props.signal = sig;
         }
 
+        self.publish(d);
+    }
+
+    /// Publishes Modem1 and logs each change of what tells the SIM and radio
+    /// story: state, technology, the radio's wish and power, what the SIM
+    /// said and the tries left. Never an identity, number, cell or APN.
+    fn publish(&mut self, d: &Daemon<'_>) {
+        let line = state_line(
+            &self.props,
+            d.settings.radio_enabled,
+            self.radio(d),
+            self.sim_said,
+        );
+        if line != self.told {
+            log(&line);
+            self.told = line;
+        }
         d.bus.publish_modem(&self.props);
     }
 
@@ -1667,6 +1721,7 @@ impl AtLife {
             (_, Some(Lock::Free)) => SimSeen::Ready,
             _ => SimSeen::Unclear,
         };
+        self.sim_said = seen.name();
         if self.cfg.strict_sim && !self.damper.judge(seen, fresh) {
             self.props.pin_retries = retries;
             self.sim_read = false;
@@ -2123,6 +2178,12 @@ impl AtLife {
                     || line.starts_with("+ESIMIND:")
                     || (self.cfg.strict_sim && line.starts_with("+ESIMS:"))
                 {
+                    if line.starts_with("+ESIMS:") {
+                        log(format!(
+                            "SIM report {}",
+                            esims_values(&line).unwrap_or("(odd)")
+                        ));
+                    }
                     self.sim_read = false;
                     self.refresh_modem(d).await;
                     self.maybe_connect_data(d).await;
@@ -2321,7 +2382,7 @@ impl AtLife {
                     Timer::after(Duration::from_millis(800)).await;
                     // The prompt goes away at once, whatever the SIM says.
                     self.props.state = "starting".into();
-                    d.bus.publish_modem(&self.props);
+                    self.publish(d);
                 } else {
                     // The tries left come from the SIM, never from counting.
                     let epinc = self.at.cmd("AT+EPINC?").await.ok();
@@ -2390,6 +2451,10 @@ impl AtLife {
                         .await
                         .map(|_| ())
                         .map_err(Error::Failed);
+                    match &r {
+                        Ok(()) => log("airplane mode as asked (AT+CFUN=4)"),
+                        Err(e) => log(format!("AT+CFUN=4: {e}")),
+                    }
                     self.radio_on = false;
                     self.refresh_modem(d).await;
                     let _ = reply.try_send(r);
@@ -2421,6 +2486,10 @@ impl AtLife {
                         .await
                         .map(|_| ())
                         .map_err(Error::Failed);
+                    match &r {
+                        Ok(()) => log("airplane mode as asked (AT+CFUN=4)"),
+                        Err(e) => log(format!("AT+CFUN=4: {e}")),
+                    }
                     self.refresh_modem(d).await;
                     let _ = reply.try_send(r);
                 } else {
@@ -2488,7 +2557,7 @@ impl AtLife {
                 d.settings.sim_slot = slot;
                 let _ = config::save(&d.state_dir, config::SIM_SLOT, slot);
                 self.props.sim_slot = slot;
-                d.bus.publish_modem(&self.props);
+                self.publish(d);
                 let _ = reply.try_send(Ok(()));
             }
             Command::SetDeliveryReports(on, reply) => {
@@ -2631,6 +2700,25 @@ mod tests {
         let parts = pdu::encode_submit("+393518513652", "test", 1, false).unwrap();
         assert_eq!(parts[0][0], 0x00);
         assert!(parts[0].len() > 1);
+    }
+
+    #[test]
+    fn logs_states_without_identities() {
+        let mut p = ModemProps::starting(1);
+        p.state = "locked".into();
+        p.pin_retries = 3;
+        p.operator = "Test Network".into();
+        p.number = "+15555550100".into();
+        let line = state_line(&p, true, false, "locked");
+        assert_eq!(
+            line,
+            "now locked (none), radio wanted on and off, SIM locked, PIN tries 3"
+        );
+        assert!(!line.contains("Test") && !line.contains("555"));
+        assert_eq!(esims_values("+ESIMS: 0,10"), Some("0,10"));
+        assert_eq!(esims_values("+ESIMS: 1"), Some("1"));
+        assert_eq!(esims_values("+ESIMS: \"8949\""), None);
+        assert_eq!(esims_values("+ESIMS: 1,2,3,4,5,6,7,8,9"), None);
     }
 
     #[test]
