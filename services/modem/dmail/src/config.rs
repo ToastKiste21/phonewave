@@ -96,6 +96,10 @@ pub struct AtConfig {
     /// roaming starts, and comes back at home. SetData still saves the
     /// choice. Not set: true.
     pub roaming_data: Option<bool>,
+    /// false: the phone has no voice path, so a call would connect without
+    /// sound. Dial and Answer answer NotSupported, emergency calls included;
+    /// Hangup still turns a call away. Not set: true.
+    pub voice: Option<bool>,
     /// A program, by absolute path, that dmail runs at the start of each
     /// life of the modem, before it waits for `modem_sysfs`, and kills
     /// after 60 s. Exit 0: go on. Exit 3: there is no modem in this boot,
@@ -517,7 +521,7 @@ ims_apn = "VZWIMS"
         assert!(!at.strict_sim && !at.radio_after_pin);
         assert_eq!(at.setup, None);
         assert_eq!(at.cell_ids, None);
-        assert_eq!(at.roaming_data, None);
+        assert_eq!((at.roaming_data, at.voice), (None, None));
     }
 
     #[test]
@@ -527,11 +531,12 @@ ims_apn = "VZWIMS"
         let at = "[at]\nport = \"/dev/wwan0at0\"\ninterface = \"ccmni0\"\n";
         fs::write(
             &path,
-            format!("{at}cell_ids = false\nroaming_data = false\n"),
+            format!("{at}cell_ids = false\nroaming_data = false\nvoice = false\n"),
         )
         .unwrap();
         let at = Device::load(&path).unwrap().at.unwrap();
         assert_eq!((at.cell_ids, at.roaming_data), (Some(false), Some(false)));
+        assert_eq!(at.voice, Some(false));
         fs::remove_file(&path).unwrap();
     }
 

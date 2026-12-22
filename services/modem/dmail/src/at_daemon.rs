@@ -49,6 +49,8 @@ const UE_MODE: &str = "AT+CEMODE=2";
 const RADIO_OFF: Duration = Duration::from_secs(2);
 /// For `AT+CFUN`, unless the device file says otherwise.
 const RADIO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Why Dial and Answer are refused without `voice`.
+const NO_VOICE: &str = "no voice path on this phone";
 /// Up to here for the SIM's answer to `AT+CPIN=`.
 const PIN_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MTU: u32 = 1416;
@@ -2707,6 +2709,14 @@ impl AtLife {
             }
             Command::Send(id) => {
                 self.send_sms(d, id).await;
+            }
+            // Without a voice path a call would connect without sound, an
+            // emergency call too. Hangup stays, to turn a call away.
+            Command::Dial(_, reply) if !self.cfg.voice.unwrap_or(true) => {
+                let _ = reply.try_send(Err(Error::NotSupported(NO_VOICE.into())));
+            }
+            Command::Answer(_, reply) if !self.cfg.voice.unwrap_or(true) => {
+                let _ = reply.try_send(Err(Error::NotSupported(NO_VOICE.into())));
             }
             Command::Dial(number, reply) => match self.at.cmd(&format!("ATD{number};")).await {
                 Ok(_) => {
