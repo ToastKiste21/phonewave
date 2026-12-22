@@ -40,6 +40,8 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// open, so they go out again once it is.
 const SMS_SETUP: [&str; 2] = ["AT+CMGF=0", "AT+CNMI=2,2,0,1,0"];
 const RADIO_OFF: Duration = Duration::from_secs(2);
+/// For `AT+CFUN`, unless the device file says otherwise.
+const RADIO_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MTU: u32 = 1416;
 
 fn log(what: impl std::fmt::Display) {
@@ -239,6 +241,13 @@ impl AtClient {
             None => Err("timeout waiting for CMGS result".into()),
         }
     }
+}
+
+/// How long `AT+CFUN` may take: the device file's `radio_timeout`, else
+/// 10 s.
+fn radio_timeout(cfg: &AtConfig) -> Duration {
+    cfg.radio_timeout
+        .map_or(RADIO_TIMEOUT, |s| Duration::from_secs(s.into()))
 }
 
 fn gate_open(cfg: &AtConfig) -> bool {
@@ -1008,13 +1017,13 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
                     d.settings.radio_enabled = false;
                 }
                 Ok(()) => {
-                    if let Err(e) = at.cmd_timeout("AT+CFUN=1", Duration::from_secs(10)).await {
+                    if let Err(e) = at.cmd_timeout("AT+CFUN=1", radio_timeout(cfg)).await {
                         log(format!("AT+CFUN=1: {e}"));
                     }
                 }
             }
         } else if !d.settings.radio_enabled && is_on {
-            if let Err(e) = at.cmd_timeout("AT+CFUN=4", Duration::from_secs(10)).await {
+            if let Err(e) = at.cmd_timeout("AT+CFUN=4", radio_timeout(cfg)).await {
                 log(format!("AT+CFUN=4: {e}"));
             }
         }
@@ -1123,11 +1132,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
                     log("the radio is no longer cleared for use: turning it off");
                     d.settings.radio_enabled = false;
                     st.disconnect_data(d, "off").await;
-                    if let Err(e) = st
-                        .at
-                        .cmd_timeout("AT+CFUN=4", Duration::from_secs(10))
-                        .await
-                    {
+                    if let Err(e) = st.at.cmd_timeout("AT+CFUN=4", radio_timeout(&st.cfg)).await {
                         log(format!("AT+CFUN=4: {e}"));
                     }
                 }
@@ -1903,7 +1908,7 @@ impl AtLife {
                     self.disconnect_data(d, "off").await;
                     let r = self
                         .at
-                        .cmd_timeout("AT+CFUN=4", Duration::from_secs(10))
+                        .cmd_timeout("AT+CFUN=4", radio_timeout(&self.cfg))
                         .await
                         .map(|_| ())
                         .map_err(Error::Failed);
@@ -1912,7 +1917,7 @@ impl AtLife {
                 } else {
                     let r = self
                         .at
-                        .cmd_timeout("AT+CFUN=1", Duration::from_secs(10))
+                        .cmd_timeout("AT+CFUN=1", radio_timeout(&self.cfg))
                         .await
                         .map(|_| ())
                         .map_err(Error::Failed);
@@ -1936,7 +1941,7 @@ impl AtLife {
                 let r = match radio_cleared(&self.at, &self.cfg).await {
                     Ok(()) => self
                         .at
-                        .cmd_timeout("AT+CFUN=1", Duration::from_secs(10))
+                        .cmd_timeout("AT+CFUN=1", radio_timeout(&self.cfg))
                         .await
                         .map(|_| ()),
                     Err(e) => {

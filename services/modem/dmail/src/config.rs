@@ -54,6 +54,10 @@ pub struct AtConfig {
     /// have, or "" for any answer. One that fails keeps the radio off.
     #[serde(default)]
     pub before_radio: Vec<[String; 2]>,
+    /// Seconds `AT+CFUN` may take, 1 to 300; 10 if not set. Some modems
+    /// start their whole radio on `AT+CFUN=1`, far longer than other
+    /// commands take.
+    pub radio_timeout: Option<u16>,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
@@ -230,6 +234,12 @@ impl Device {
             if at.port.is_empty() || at.interface.is_empty() {
                 return Err(format!(
                     "{}: [at] requires non-empty port and interface",
+                    path.display()
+                ));
+            }
+            if at.radio_timeout.is_some_and(|s| !(1..=300).contains(&s)) {
+                return Err(format!(
+                    "{}: radio_timeout is 1 to 300 seconds",
                     path.display()
                 ));
             }
@@ -446,6 +456,21 @@ ims_apn = "VZWIMS"
         fs::remove_file(&path).unwrap();
         assert!(!at.ask_first);
         assert!(at.radio_gate.is_none() && at.before_radio.is_empty());
+        assert_eq!(at.radio_timeout, None);
+    }
+
+    #[test]
+    fn checks_the_radio_timeout() {
+        let path = std::env::temp_dir().join(format!("dmail-at-cfun-{}.toml", std::process::id()));
+        let at = "[at]\nport = \"/dev/wwan0at0\"\ninterface = \"ccmni0\"\n";
+        fs::write(&path, format!("{at}radio_timeout = 60\n")).unwrap();
+        let device = Device::load(&path).unwrap();
+        assert_eq!(device.at.unwrap().radio_timeout, Some(60));
+        for bad in ["0", "301", "-1", "\"60\""] {
+            fs::write(&path, format!("{at}radio_timeout = {bad}\n")).unwrap();
+            assert!(Device::load(&path).is_err(), "{bad}");
+        }
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
