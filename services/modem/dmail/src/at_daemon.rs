@@ -127,6 +127,8 @@ impl AtClient {
         Ok(())
     }
 
+    /// Errors name a command without its parameters: a PIN or a number must
+    /// not reach the journal or an app.
     async fn cmd_timeout(&self, cmd: &str, timeout: Duration) -> Result<Vec<String>, String> {
         let (reply_tx, reply_rx) = async_channel::bounded(1);
         self.cmd_tx
@@ -141,7 +143,7 @@ impl AtClient {
         let wire = format!("{cmd}\r\n");
         self.write_all(wire.as_bytes())
             .await
-            .map_err(|e| format!("write {cmd}: {e}"))?;
+            .map_err(|e| format!("write {}: {e}", bare(cmd)))?;
 
         let res = future::or(async { Some(reply_rx.recv().await) }, async {
             Timer::after(timeout).await;
@@ -156,7 +158,7 @@ impl AtClient {
             Some(Ok(AtResult::Err(e))) => Err(e),
             Some(Ok(AtResult::Prompt)) => Err("unexpected prompt".into()),
             Some(Err(_)) => Err("AT reader closed".into()),
-            None => Err(format!("timeout waiting for {cmd}")),
+            None => Err(format!("timeout waiting for {}", bare(cmd))),
         }
     }
 
@@ -234,6 +236,14 @@ impl AtClient {
             None => Err("timeout waiting for CMGS result".into()),
         }
     }
+}
+
+/// A command without its parameters.
+fn bare(cmd: &str) -> &str {
+    if cmd.starts_with("ATD") {
+        return "ATD";
+    }
+    cmd.split('=').next().unwrap_or(cmd)
 }
 
 enum ExpectPdu {
@@ -1155,7 +1165,7 @@ impl AtLife {
                     .iter()
                     .find(|l| l.len() >= 14 && l.bytes().all(|b| b.is_ascii_digit()))
             {
-                log(format!("SIM ready, IMSI prefix {}...", &imsi[..5]));
+                log("SIM ready");
                 self.imsi = Some(imsi.clone());
             }
             if let Ok(lines) = self.at.cmd("AT+CNUM").await
@@ -1319,7 +1329,7 @@ impl AtLife {
         }
 
         let apn_name = self.pick_apn();
-        log(format!("starting mobile data (apn={apn_name:?})"));
+        log("starting mobile data");
         d.bus.update_data(|p| {
             p.state = "connecting".into();
             p.apn = apn_name.clone();
@@ -1334,10 +1344,7 @@ impl AtLife {
                     self.schedule_retry(d, &e);
                     return;
                 }
-                log(format!(
-                    "data connected on {} ip={} mtu={} dns={:?}",
-                    sess.iface, sess.address, sess.mtu, sess.dns
-                ));
+                log(format!("data connected on {} mtu={}", sess.iface, sess.mtu));
                 self.retry_delay = FIRST_RETRY;
                 self.retry_at = None;
                 d.bus.update_data(|p| {
@@ -1565,7 +1572,7 @@ impl AtLife {
                             .ok()
                             .is_some_and(|ls| ls.iter().any(|l| l.trim() == "+CGACT: 1,1"));
                         if !still_active {
-                            log(format!("data dropped by network ({line})"));
+                            log("the network deactivated the data bearer");
                             self.disconnect_data(d, "disconnected").await;
                             if d.settings.data_enabled {
                                 self.schedule_retry(d, "network deactivated PDP");
@@ -1618,7 +1625,7 @@ impl AtLife {
                 match done {
                     Ok(messages) => {
                         for (id, peer) in messages {
-                            log(format!("SMS received id={id} from {peer}"));
+                            log(format!("SMS received id={id}"));
                             d.bus.message_received(id, &peer);
                         }
                     }
@@ -2008,5 +2015,16 @@ mod tests {
         let parts = pdu::encode_submit("+393518513652", "test", 1, false).unwrap();
         assert_eq!(parts[0][0], 0x00);
         assert!(parts[0].len() > 1);
+    }
+
+    #[test]
+    fn names_commands_without_their_parameters() {
+        assert_eq!(bare(r#"AT+CPIN="1234""#), "AT+CPIN");
+        assert_eq!(bare("ATD0123456789;"), "ATD");
+        assert_eq!(
+            bare(r#"AT+CGDCONT=1,"IP","internet.example""#),
+            "AT+CGDCONT"
+        );
+        assert_eq!(bare("AT+CPIN?"), "AT+CPIN?");
     }
 }
