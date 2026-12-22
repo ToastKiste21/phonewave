@@ -186,8 +186,9 @@ fi
 # The boot partition with this kernel's modules: its filesystem starts at
 # the page after the payload the header lists. The ramdisk is empty where
 # the early userspace is an init_boot of its own; a phone without an
-# init_boot partition carries it in boot, after the kernel. Whichever slot
-# holds a folder named after the running kernel is the one that booted.
+# init_boot partition carries it in boot, after the kernel. The slot that
+# booted is tried first; else whichever slot holds a folder named after the
+# running kernel counts as the one that booted.
 tail_offset() {
 	# Header v3/v4: kernel and ramdisk sizes at 8 and 12, 4096-byte pages.
 	# Header v2: kernel 8, ramdisk 16, second 24, page size 36, recovery DTBO
@@ -207,7 +208,22 @@ tail_offset() {
 }
 modules() {
 	release=$(uname -r)
+	# With the same kernel in both slots, the first in sysfs order would win
+	# whichever slot booted, and the other slot, mounted, could not be
+	# written while the system runs.
+	booted=$(sed -n 's/^androidboot\.slot_suffix = "\(_[ab]\)"$/\1/p' /proc/bootconfig 2>/dev/null)
+	[ -n "$booted" ] ||
+		booted=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot\.slot_suffix=\(_[ab]\)$/\1/p' | tail -n 1)
+	first=
+	rest=
 	for b in /sys/class/block/sd*; do
+		if grep -qx "PARTNAME=boot$booted" "$b/uevent" 2>/dev/null; then
+			first="$first $b"
+		else
+			rest="$rest $b"
+		fi
+	done
+	for b in $first $rest; do
 		grep -qx 'PARTNAME=boot\(_[ab]\)\{0,1\}' $b/uevent 2>/dev/null || continue
 		boot=/dev/${b##*/}
 		offset=$(tail_offset $boot) || continue
