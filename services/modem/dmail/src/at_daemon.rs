@@ -1299,9 +1299,15 @@ impl AtLife {
         }
     }
 
+    /// The APN for mobile data: the APN file, else the provider database by
+    /// the IMSI, else none. It goes into AT+CGDCONT as it is, so a name that
+    /// could break the command counts as none from there.
     fn pick_apn(&self) -> String {
         if let Ok(Some(ov)) = config::apn_override(Path::new(config::APN_FILE)) {
-            return ov;
+            if config::valid_at_apn(&ov) {
+                return ov;
+            }
+            log("APN file: the name cannot go into an AT command, ignored");
         }
         if let Some(imsi) = &self.imsi
             && imsi.len() >= 5
@@ -1310,12 +1316,14 @@ impl AtLife {
             // Try 2-digit MNC first, then 3-digit MNC
             if let Ok(mnc2) = imsi[3..5].parse::<u16>()
                 && let Some(found) = apn::lookup(mcc, mnc2, None)
+                && config::valid_at_apn(&found)
             {
                 return found;
             }
             if imsi.len() >= 6
                 && let Ok(mnc3) = imsi[3..6].parse::<u16>()
                 && let Some(found) = apn::lookup(mcc, mnc3, None)
+                && config::valid_at_apn(&found)
             {
                 return found;
             }

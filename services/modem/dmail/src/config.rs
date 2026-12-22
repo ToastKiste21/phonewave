@@ -268,6 +268,17 @@ pub fn apn_override(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// Whether an APN can go into an AT command as it is, between quotes: up to
+/// 100 printable ASCII characters (3GPP TS 23.003), no quote and no
+/// backslash. A quote or a backslash escape could end the APN's string
+/// early and a line break the command, with more AT after it.
+pub fn valid_at_apn(apn: &str) -> bool {
+    apn.len() <= 100
+        && apn
+            .bytes()
+            .all(|b| (b' '..=b'~').contains(&b) && b != b'"' && b != b'\\')
+}
+
 pub const DATA_ENABLED: &str = "data-enabled";
 pub const RADIO_ENABLED: &str = "radio-enabled";
 pub const DELIVERY_REPORTS: &str = "delivery-reports";
@@ -403,6 +414,23 @@ ims_apn = "VZWIMS"
         );
         let vzw = sit.extras(Some("us_vzw"));
         assert_eq!((vzw.ims_apn(), vzw.ims_attach()), ("IMS", true));
+    }
+
+    #[test]
+    fn apns_that_fit_an_at_command() {
+        for good in ["", "internet", "internet.example", "a-b.c_d", "ims "] {
+            assert!(valid_at_apn(good), "{good:?}");
+        }
+        for bad in [
+            "a\"b",
+            "x\",\"IP\",\"y",
+            "a\r\nAT+CFUN=0",
+            "a\\22b",
+            "\u{e9}",
+            &"x".repeat(101),
+        ] {
+            assert!(!valid_at_apn(bad), "{bad:?}");
+        }
     }
 
     #[test]
