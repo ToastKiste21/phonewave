@@ -40,6 +40,10 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// SMS come as PDUs and at once. The modem may refuse these before the SIM is
 /// open, so they go out again once it is.
 const SMS_SETUP: [&str; 2] = ["AT+CMGF=0", "AT+CNMI=2,2,0,1,0"];
+/// Registration reports with the cell's location and the access technology.
+const REGISTRATION: [&str; 3] = ["AT+CREG=2", "AT+CEREG=2", "AT+C5GREG=2"];
+/// Registration reports with the state alone: no cell identities.
+const REGISTRATION_WITHOUT_CELLS: [&str; 3] = ["AT+CREG=1", "AT+CEREG=1", "AT+C5GREG=1"];
 /// The UE mode of operation, which MediaTek modems keep in their NVRAM.
 const UE_MODE: &str = "AT+CEMODE=2";
 const RADIO_OFF: Duration = Duration::from_secs(2);
@@ -1317,13 +1321,18 @@ async fn life(
     ));
 
     // Basic AT initialization
+    let reg = if cfg.cell_ids.unwrap_or(true) {
+        REGISTRATION
+    } else {
+        REGISTRATION_WITHOUT_CELLS
+    };
     for init in [
         "ATE0",
         "AT+CMEE=2",
         UE_MODE,
-        "AT+CREG=2",
-        "AT+CEREG=2",
-        "AT+C5GREG=2",
+        reg[0],
+        reg[1],
+        reg[2],
         SMS_SETUP[0],
         SMS_SETUP[1],
         "AT+CLIP=1",
@@ -2826,6 +2835,16 @@ mod tests {
         let parts = pdu::encode_submit("+393518513652", "test", 1, false).unwrap();
         assert_eq!(parts[0][0], 0x00);
         assert!(parts[0].len() > 1);
+    }
+
+    #[test]
+    fn registration_without_cell_information() {
+        for prefix in ["+CREG:", "+CEREG:", "+C5GREG:"] {
+            let reg = |v: &str| parse_reg(&[format!("{prefix} {v}")], prefix);
+            assert_eq!(reg("1,1"), Some((1, None)));
+            assert_eq!(reg("1,5"), Some((5, None)));
+            assert_eq!(reg("1,0"), Some((0, None)));
+        }
     }
 
     #[test]

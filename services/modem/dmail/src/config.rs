@@ -87,6 +87,11 @@ pub struct AtConfig {
     /// go on stays off until it is asked for again.
     #[serde(default)]
     pub radio_after_pin: bool,
+    /// false: the modem reports the registration without the cell's
+    /// location area and identity (`AT+CREG=1` and the like, not `=2`).
+    /// dmail does not use them; the access technology then comes from
+    /// `AT+COPS?` alone. Not set: true.
+    pub cell_ids: Option<bool>,
     /// A program, by absolute path, that dmail runs at the start of each
     /// life of the modem, before it waits for `modem_sysfs`, and kills
     /// after 60 s. Exit 0: go on. Exit 3: there is no modem in this boot,
@@ -507,6 +512,7 @@ ims_apn = "VZWIMS"
         assert!(!at.keep_modem_settings && !at.keep_sim_messages);
         assert!(!at.strict_sim && !at.radio_after_pin);
         assert_eq!(at.setup, None);
+        assert_eq!(at.cell_ids, None);
     }
 
     #[test]
