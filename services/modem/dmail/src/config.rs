@@ -63,6 +63,18 @@ pub struct AtConfig {
     /// (`AT+EPOC`) and sets it (`AT+EIAAPN`), in the modem's RAM: MD6297
     /// refuses LTE without it and takes 2G.
     pub attach_apn: Option<String>,
+    /// Leave what the modem keeps across restarts as it is: dmail sets no
+    /// UE mode (`AT+CEMODE`), and when the SIM is ready no initial attach
+    /// context (`AT+CGDCONT=0`) and no radio access technologies
+    /// (`AT+ERAT`). MediaTek modems keep these in their NVRAM. A data
+    /// session still sets its contexts as before.
+    #[serde(default)]
+    pub keep_modem_settings: bool,
+    /// Leave the messages stored on the SIM where they are: dmail does not
+    /// move them into its store, which deletes them on the SIM. Messages
+    /// that come in are still delivered as they arrive.
+    #[serde(default)]
+    pub keep_sim_messages: bool,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
@@ -469,6 +481,7 @@ ims_apn = "VZWIMS"
         assert!(at.radio_gate.is_none() && at.before_radio.is_empty());
         assert_eq!(at.radio_timeout, None);
         assert_eq!(at.attach_apn, None);
+        assert!(!at.keep_modem_settings && !at.keep_sim_messages);
     }
 
     #[test]

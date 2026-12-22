@@ -39,6 +39,8 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 /// SMS come as PDUs and at once. The modem may refuse these before the SIM is
 /// open, so they go out again once it is.
 const SMS_SETUP: [&str; 2] = ["AT+CMGF=0", "AT+CNMI=2,2,0,1,0"];
+/// The UE mode of operation, which MediaTek modems keep in their NVRAM.
+const UE_MODE: &str = "AT+CEMODE=2";
 const RADIO_OFF: Duration = Duration::from_secs(2);
 /// For `AT+CFUN`, unless the device file says otherwise.
 const RADIO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1009,7 +1011,7 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
     for init in [
         "ATE0",
         "AT+CMEE=2",
-        "AT+CEMODE=2",
+        UE_MODE,
         "AT+CREG=2",
         "AT+CEREG=2",
         "AT+C5GREG=2",
@@ -1018,6 +1020,9 @@ async fn life(d: &mut Daemon<'_>, cfg: &AtConfig) -> Result<End, String> {
         "AT+CLIP=1",
         "AT+COPS=3,0",
     ] {
+        if init == UE_MODE && cfg.keep_modem_settings {
+            continue;
+        }
         if let Err(e) = at.cmd(init).await {
             log(format!("init {init}: {e}"));
         }
@@ -1257,11 +1262,14 @@ impl AtLife {
                     log(format!("{setup}: {e}"));
                 }
             }
-            self.drain_stored_sms(d).await;
+            if !self.cfg.keep_sim_messages {
+                self.drain_stored_sms(d).await;
+            }
         }
 
-        // Configure initial EPS attach APN and enable 5G/4G/3G/2G RAT mode once
-        if self.imsi.is_some() && !self.rat_configured {
+        // Configure initial EPS attach APN and enable 5G/4G/3G/2G RAT mode
+        // once, where the modem's own settings may change.
+        if !self.cfg.keep_modem_settings && self.imsi.is_some() && !self.rat_configured {
             self.rat_configured = true;
             let apn_name = self.pick_apn();
             if !apn_name.is_empty() {
