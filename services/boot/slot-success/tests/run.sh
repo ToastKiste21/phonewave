@@ -207,6 +207,36 @@ run mark
 check "devinfo: another magic is Qualcomm's devinfo, left alone" "$status $(called) $(devinfo_flags)" "0 -m 1 2 3 0 0 3 4 0 0 107 101 101 112"
 rm "$work/by-partlabel/devinfo"
 
+# A MediaTek-like A/B phone, with lk_a and lk_b, and a boot tail's
+# phone.conf. pissarro's and tb373fu's say nothing of the slots: the slot is
+# marked through qbootctl as before. One that says boot-slots=misc, as the
+# Redmi Note 11S 5G's (opal) does: no GPT bits are read or written, and
+# status and mark exit 0.
+repo=$(cd -- "$root/../../.." && pwd)
+tail=$work/root/usr/lib/modules/$(uname -r)
+mkdir -p "$tail"
+ln -s "$work/sde14" "$work/by-partlabel/lk_a"
+ln -s "$work/sde57" "$work/by-partlabel/lk_b"
+for device in pissarro tb373fu; do
+    cp "$repo/devices/$device/boot/tail/phone.conf" "$tail/phone.conf"
+    echo 48,49,50,51 >"$work/bits"
+    run status
+    check "$device: status reads the GPT" "$status $out" "1 Slot b: not marked successful, 1 boot try left."
+    run mark
+    check "$device: mark marks through qbootctl" "$status $(called) $(cat "$work/bits")" "0 -m 1 48,49,50,51,54"
+done
+printf '# LK keeps the slots in misc.\nboot-slots = misc\n' >"$tail/phone.conf"
+echo 48,49,50,51 >"$work/bits"
+run status
+check "boot-slots=misc: status exits 0" "$status $out" "0 Slots in misc: no slot mark."
+run mark
+check "boot-slots=misc: mark exits 0 without calling qbootctl" "$status $(called) $(cat "$work/bits")" "0 none 48,49,50,51"
+printf '# boot-slots=misc\n' >"$tail/phone.conf"
+echo 48,49,50,51 >"$work/bits"
+run mark
+check "boot-slots=misc in a comment changes nothing" "$status $(called)" "0 -m 1"
+rm "$tail/phone.conf" "$work/by-partlabel/lk_a" "$work/by-partlabel/lk_b"
+
 # A non-A/B device has only a single boot partition: status and mark exit 0.
 rm "$work/by-partlabel/boot_a" "$work/by-partlabel/boot_b"
 ln -s "$work/sde14" "$work/by-partlabel/boot"

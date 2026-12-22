@@ -5,6 +5,7 @@
 # falls back to the other slot. On Qualcomm phones the slot attributes are
 # read from the GPT and written only through qbootctl; on Google's Tensor
 # phones they are in the devinfo partition, which mark changes one bit of.
+# A phone whose boot tail says boot-slots=misc gets no mark.
 set -eu
 
 #
@@ -22,6 +23,7 @@ bootconfig=$root/proc/bootconfig
 cmdline=$root/proc/cmdline
 uptime=$root/proc/uptime
 partlabels=$root/dev/disk/by-partlabel
+phone_conf=$root/usr/lib/modules/$(uname -r)/phone.conf
 # How long mark waits for systemd to finish starting, after the settle time.
 startup_limit=300
 
@@ -157,11 +159,23 @@ is_non_ab() {
     ! devinfo && [ -e "$partlabels/boot" ] && [ ! -e "$partlabels/boot_a" ] && [ ! -e "$partlabels/boot_b" ]
 }
 
+# A bootloader that keeps its A/B state in misc (bootloader_control), not in
+# the GPT, such as MediaTek's LK on MT6833: the boot tail's phone.conf says
+# boot-slots=misc. Marking there would write the boot disk's partition table
+# for bits that bootloader was not seen to use.
+misc_slots() {
+    [ "$(sed -n -e 's/#.*//' -e 's/[[:space:]]//g' -e 's/^boot-slots=//p' "$phone_conf" 2>/dev/null | tail -n 1)" = misc ]
+}
+
 # Exit 0 only when another boot of the slot costs no retry.
 status() {
     read_conf
     if is_non_ab; then
         echo "Non-A/B device: no boot slot."
+        return 0
+    fi
+    if misc_slots; then
+        echo "Slots in misc: no slot mark."
         return 0
     fi
     linux_slot
@@ -214,6 +228,10 @@ mark() {
     read_conf
     if is_non_ab; then
         echo "Non-A/B device: no boot slot to mark."
+        return 0
+    fi
+    if misc_slots; then
+        echo "Slots in misc: no slot mark to set."
         return 0
     fi
     linux_slot

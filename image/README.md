@@ -222,7 +222,10 @@ and `remoteproc-start=` (remote processors their driver leaves off).
 system starts. The Tab Pro needs it: started by a cable (`usb`), its
 bootloader expects offline charging and does not load the radios' firmware.
 Only name a reason that a restart replaces, or the phone never starts; a
-held volume key still reaches the rescue. Unit names stay between packages,
+held volume key still reaches the rescue. `boot-slots=misc` is for
+slot-success: the phone's bootloader keeps its A/B state in `misc`, not in
+the GPT, and slot-success marks no slot (`services/boot/slot-success`).
+Unit names stay between packages,
 which update together, and never reach a boot image; a phone without the
 package starts nothing. `phonewave-tail --tail DIR --print` lists what a
 tail turns on, and `image/tests/phonewave-tail` checks every device's;

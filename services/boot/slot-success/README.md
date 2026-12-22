@@ -43,6 +43,14 @@ sets the running slot's successful flag in `devinfo` and changes nothing
 else there; the HAL's anti-rollback step is never taken. Qualcomm's
 `devinfo` has another magic and is left alone.
 
+A phone whose bootloader keeps its A/B state in `misc`
+(`bootloader_control`), not in the GPT, says so in its boot tail's
+`phone.conf`: `boot-slots=misc`. slot-success marks nothing there: `status`
+and `mark` say so and exit 0, as on a non-A/B device. MediaTek's LK on
+MT6833 is such a bootloader: it boots the slot `misc` names, and was not
+seen to use the GPT bits qbootctl would write. A MediaTek phone whose tail
+does not say so, such as `pissarro` or `tb373fu`, keeps the GPT path.
+
 slot-success only ever marks; it never changes the active slot.
 
 `slot-success status` prints the slot's state and exits 0 only when another
