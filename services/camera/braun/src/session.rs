@@ -324,9 +324,7 @@ impl Session {
                         self.shoot(shot, size, fds, &mut device, exposure, &rendering)
                             .map_err(failed)?;
                         // Back to the preview's exposure.
-                        device
-                            .expose(exposure.lines, exposure.gain)
-                            .map_err(failed)?;
+                        settle(&mut device, exposure).map_err(failed)?;
                         since_exposure = 0;
                     }
                 }
@@ -435,9 +433,9 @@ impl Session {
         if let (Some(raw), Some(notes)) = (files.next(), files.next()) {
             keep_raw(device, raw, notes, exposure, rendering)?;
         }
-        let groups = burst(device, exposure)?;
-        tell(&self.socket, &Reply::Captured(shot));
         let camera = device.camera.clone();
+        let groups = burst(device, &camera, exposure)?;
+        tell(&self.socket, &Reply::Captured(shot));
         let stride = device.stride();
         let socket = self.socket.clone();
         let rendering = *rendering;
@@ -515,22 +513,64 @@ fn step_sweep(
     Ok(false)
 }
 
+/// What a burst asks of the device; the tests stand in for it.
+trait Shutter {
+    fn expose(&mut self, lines: u32, gain: f32) -> std::io::Result<()>;
+    /// Gives back the frames already finished, without waiting.
+    fn drain(&mut self) -> std::io::Result<()>;
+    /// Waits for the next frame and lets it go.
+    fn skip(&mut self) -> std::io::Result<()>;
+    /// Waits for the next frame and copies it.
+    fn take(&mut self) -> std::io::Result<Vec<u8>>;
+}
+
+impl Shutter for Device {
+    fn expose(&mut self, lines: u32, gain: f32) -> std::io::Result<()> {
+        Device::expose(self, lines, gain)
+    }
+
+    fn drain(&mut self) -> std::io::Result<()> {
+        Device::drain(self)
+    }
+
+    fn skip(&mut self) -> std::io::Result<()> {
+        self.frame().map(drop)
+    }
+
+    fn take(&mut self) -> std::io::Result<Vec<u8>> {
+        Ok(self.frame()?.data.to_vec())
+    }
+}
+
+/// Sets `exposure` and waits until the next frame has it. Frames that were
+/// finished before do not count toward `SETTLE`: they pile up at the driver
+/// when a burst copies slower than the sensor sends, and skipping them in
+/// place of the sensor's would let a frame of the last exposure through.
+fn settle(device: &mut impl Shutter, exposure: Exposure) -> std::io::Result<()> {
+    device.expose(exposure.lines, exposure.gain)?;
+    device.drain()?;
+    for _ in 0..SETTLE {
+        device.skip()?;
+    }
+    Ok(())
+}
+
 /// Takes the bracketed burst around `exposure`.
-fn burst(device: &mut Device, exposure: Exposure) -> std::io::Result<Vec<Group>> {
-    let camera = device.camera.clone();
+fn burst(
+    device: &mut impl Shutter,
+    camera: &Camera,
+    exposure: Exposure,
+) -> std::io::Result<Vec<Group>> {
     let mut groups = Vec::new();
     for (factor, count) in BRACKET {
-        let group_exposure = Exposure::of(exposure.on_sensor(&camera) * factor, &camera);
-        device.expose(group_exposure.lines, group_exposure.gain)?;
-        for _ in 0..SETTLE {
-            device.frame()?;
-        }
+        let group_exposure = Exposure::of(exposure.on_sensor(camera) * factor, camera);
+        settle(device, group_exposure)?;
         let mut frames = Vec::with_capacity(count);
         for _ in 0..count {
-            frames.push(device.frame()?.data.to_vec());
+            frames.push(device.take()?);
         }
         groups.push(Group {
-            exposure: group_exposure.on_sensor(&camera),
+            exposure: group_exposure.on_sensor(camera),
             frames,
         });
     }
@@ -570,4 +610,202 @@ fn keep_raw(
         rendering.ccm.map(|value| value.to_string()).join(" "),
     );
     notes.write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::{BRACKET, Shutter, burst, settle};
+    use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline};
+    use crate::isp::Exposure;
+    use crate::profile::GainModel;
+
+    /// Microseconds from frame to frame, and the part of it a frame takes
+    /// to arrive.
+    const PERIOD: u64 = 33_343;
+    const READOUT: u64 = 32_333;
+    /// Microseconds one control takes to write.
+    const WRITE: u64 = 400;
+    /// A control written while frame n arrives is in frame n + LATENCY.
+    const LATENCY: u64 = 2;
+
+    /// A sensor that never waits, and a driver with four buffers: a frame
+    /// that finds none is lost. A frame's data is how it was exposed.
+    struct Sensor {
+        now: u64,
+        /// The frame arriving, and whether it has a buffer.
+        frame: u64,
+        stored: bool,
+        ready: VecDeque<(u32, f32)>,
+        free: usize,
+        held: bool,
+        lines: Vec<(u64, u32)>,
+        gain: Vec<(u64, f32)>,
+        /// Microseconds one copy takes.
+        copy: u64,
+        lost: usize,
+    }
+
+    /// The value in frame `frame` of those set from a frame on.
+    fn at<T: Copy>(set: &[(u64, T)], frame: u64) -> T {
+        set.iter().rfind(|(from, _)| *from <= frame).unwrap().1
+    }
+
+    impl Sensor {
+        fn new(exposure: Exposure, copy: u64) -> Self {
+            Self {
+                now: 0,
+                frame: 0,
+                stored: true,
+                ready: VecDeque::new(),
+                free: 3,
+                held: false,
+                lines: vec![(0, exposure.lines)],
+                gain: vec![(0, exposure.gain)],
+                copy,
+                lost: 0,
+            }
+        }
+
+        fn arrival(&self) -> u64 {
+            self.frame * PERIOD + READOUT
+        }
+
+        /// Time passes to `to`.
+        fn run(&mut self, to: u64) {
+            while self.arrival() <= to {
+                if self.stored {
+                    let exposed = (at(&self.lines, self.frame), at(&self.gain, self.frame));
+                    self.ready.push_back(exposed);
+                } else {
+                    self.lost += 1;
+                }
+                self.stored = self.free > 0;
+                self.free -= usize::from(self.stored);
+                self.frame += 1;
+            }
+            self.now = self.now.max(to);
+        }
+
+        fn release(&mut self) {
+            self.free += usize::from(std::mem::take(&mut self.held));
+        }
+
+        fn next(&mut self) -> (u32, f32) {
+            self.release();
+            while self.ready.is_empty() {
+                self.run(self.arrival());
+            }
+            self.held = true;
+            self.ready.pop_front().unwrap()
+        }
+    }
+
+    impl Shutter for Sensor {
+        fn expose(&mut self, lines: u32, gain: f32) -> std::io::Result<()> {
+            self.run(self.now + WRITE);
+            self.lines.push((self.now / PERIOD + LATENCY, lines));
+            self.run(self.now + WRITE);
+            self.gain.push((self.now / PERIOD + LATENCY, gain));
+            Ok(())
+        }
+
+        fn drain(&mut self) -> std::io::Result<()> {
+            self.release();
+            self.free += self.ready.len();
+            self.ready.clear();
+            Ok(())
+        }
+
+        fn skip(&mut self) -> std::io::Result<()> {
+            self.next();
+            Ok(())
+        }
+
+        fn take(&mut self) -> std::io::Result<Vec<u8>> {
+            let (lines, gain) = self.next();
+            self.run(self.now + self.copy);
+            Ok([lines.to_le_bytes(), gain.to_le_bytes()].concat())
+        }
+    }
+
+    fn camera() -> Camera {
+        Camera {
+            id: "test".into(),
+            model: "test".into(),
+            name: "TEST".into(),
+            entity: String::new(),
+            media: Default::default(),
+            phy: String::new(),
+            pipeline: Pipeline::QcomCamss,
+            facing: Facing::Back,
+            role: None,
+            zoom: None,
+            width: 4080,
+            height: 3072,
+            bayer: Bayer::Grbg,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.525,
+            min_lines: 1,
+            max_lines: 3146,
+            line_step: 1,
+            gain: Some(GainModel {
+                m0: 1.0,
+                c0: 0.0,
+                m1: 0.0,
+                c1: 32.0,
+            }),
+            gain_codes: 32..=2048,
+            max_gain: 16.0,
+            rotation: 0,
+            mirror: false,
+            lens: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Every frame of a burst has its group's exposure, however long a copy
+    /// takes, whenever in a frame the shutter is pressed and whatever waits
+    /// at the driver by then; and so has the preview after it.
+    #[test]
+    fn burst_frames_have_their_groups_exposure() {
+        let camera = camera();
+        let exposed = |data: &[u8]| {
+            let lines = u32::from_le_bytes(data[..4].try_into().unwrap());
+            let gain = f32::from_le_bytes(data[4..].try_into().unwrap());
+            lines as f32 * camera.line_us * gain
+        };
+        let preview = Exposure::of(60_000.0, &camera);
+        let mut lost = 0;
+        for copy in (4_000..=120_000).step_by(2_000) {
+            for start in (0..4 * PERIOD).step_by(1_111) {
+                let mut sensor = Sensor::new(preview, copy);
+                sensor.next();
+                sensor.run(sensor.now + start);
+                let groups = burst(&mut sensor, &camera, preview).unwrap();
+                for (group, (factor, count)) in groups.iter().zip(BRACKET) {
+                    let asked = preview.on_sensor(&camera) * factor;
+                    assert!((group.exposure / asked - 1.0).abs() < 0.03);
+                    assert_eq!(group.frames.len(), count);
+                    for (index, frame) in group.frames.iter().enumerate() {
+                        assert_eq!(
+                            exposed(frame),
+                            group.exposure,
+                            "frame {index} of group {factor}, copies of {copy} us, start {start}"
+                        );
+                    }
+                }
+                settle(&mut sensor, preview).unwrap();
+                let next = sensor.take().unwrap();
+                assert_eq!(exposed(&next), preview.on_sensor(&camera));
+                lost += sensor.lost;
+            }
+        }
+        // Copies slower than the sensor did lose frames.
+        assert!(lost > 0);
+    }
 }

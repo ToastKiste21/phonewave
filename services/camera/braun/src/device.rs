@@ -307,6 +307,30 @@ impl Device {
         })
     }
 
+    /// Gives back the frames the driver has finished, without waiting for
+    /// one: whatever is set next, they were taken before it.
+    pub fn drain(&mut self) -> io::Result<()> {
+        if let Some(index) = self.held.take() {
+            self.queue(index)?;
+        }
+        let mut poll = libc::pollfd {
+            fd: self.video.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        for _ in 0..self.buffers.len() {
+            // SAFETY: one pollfd for the video node.
+            if unsafe { libc::poll(&mut poll, 1, 0) } <= 0 {
+                break;
+            }
+            let mut planes = [Plane::default(); 1];
+            let mut buffer = self.buffer(0, &mut planes);
+            ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut buffer)?;
+            self.queue(buffer.index)?;
+        }
+        Ok(())
+    }
+
     /// Bytes per row of a frame.
     pub fn stride(&self) -> usize {
         self.stride
