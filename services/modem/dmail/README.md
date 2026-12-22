@@ -72,6 +72,61 @@ configures it.
 
 Getting the modem to answer is `modem-setup`.
 
+## AT device file
+
+MediaTek phones have an `[at]` section in their device file instead: dmail
+talks AT to the modem and runs mobile data on its raw-IP interface. Only
+`port` and `interface` are needed. Every other key is off when not set,
+and a device file without them works as it always did.
+
+| Key | Not set | What it does |
+|---|---|---|
+| `port` | required | The AT character device, e.g. `/dev/ttyC0` |
+| `interface` | required | The raw-IP network interface, e.g. `ccmni0` |
+| `modem_sysfs` | no wait | A sysfs directory whose `state` file says `ready` once the modem is up |
+| `setup` | nothing runs | A program, by absolute path, run at the start of each life of the modem before dmail waits for it. 60 s, then it is killed. Exit 0: go on. Exit 3: no modem in this boot, State `failed` and a new try after 10 minutes. Anything else fails |
+| `ask_first` | `false` | Without a saved choice the radio and mobile data stay off until someone turns them on |
+| `radio_gate` | no gate | A file that must exist for the radio to go on. When it goes away, dmail turns the radio off |
+| `before_radio` | `[]` | `[command, field]` pairs sent before each `AT+CFUN=1`. Each answer must have the field, or `""` for any answer, or the radio stays off |
+| `radio_timeout` | `10` | Seconds `AT+CFUN` may take, 1 to 300 |
+| `attach_apn` | not set | Before each `AT+CFUN=1`, wait for the modem's calibration (`AT+EPOC`) and set this initial attach APN (`AT+EIAAPN`), `""` for the network's choice |
+| `keep_modem_settings` | `false` | Set no UE mode (`AT+CEMODE`), initial attach context (`AT+CGDCONT=0`) or access technologies (`AT+ERAT`): the modem keeps its own |
+| `keep_sim_messages` | `false` | Leave the messages stored on the SIM there. New messages still arrive |
+| `strict_sim` | `false` | Believe the SIM only where it answers clearly. A PIN goes in only while the SIM asks for exactly its PIN with a readable count, and once until the SIM answered again; a PUK never goes in. A SIM that seems to go away or lock for a single poll is held back until the next poll says the same |
+| `radio_after_pin` | `false` | Start each life in airplane mode (`AT+CFUN=4`) and read the SIM there, so the PIN can go in first. The radio goes on for the saved choice once the SIM is ready, and counts as on once `AT+CFUN?` says so. If it does not go on, it stays off until asked again |
+| `cell_ids` | `true` | `false`: registration reports without the cell's identity (`AT+CREG=1` and the like) |
+| `roaming_data` | `true` | `false`: no mobile data while roaming. The data setting is still saved for home |
+| `voice` | `true` | `false`: Dial and Answer answer NotSupported, emergency calls included, where calls would have no sound. Hangup still works |
+
+A phone that needs all of them:
+
+```toml
+[at]
+port = "/dev/wwan0at0"
+interface = "ccmni0"
+modem_sysfs = "/sys/bus/platform/devices/10209000.modem"
+setup = "/usr/lib/example/modem-setup"
+ask_first = true
+radio_gate = "/run/example/radio-cleared"
+before_radio = [["AT+ECAL?", "1"], ["AT+CPIN?", "READY"]]
+radio_timeout = 60
+attach_apn = ""
+keep_modem_settings = true
+keep_sim_messages = true
+strict_sim = true
+radio_after_pin = true
+cell_ids = false
+roaming_data = false
+voice = false
+```
+
+The section refuses keys it does not know, so a dmail older than a key
+refuses a device file that has it and leaves the modem alone. The keys after
+`modem_sysfs` come from the bring-up of a MediaTek MT6833 phone (MD6297
+modem). As they are here they have run only against a simulated AT modem,
+not yet on a phone, and not on `ivan` or `pissarro`, whose device files set
+none of them.
+
 ## Devices
 
 | Device | State |
