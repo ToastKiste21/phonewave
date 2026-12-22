@@ -682,10 +682,19 @@ pub(crate) async fn run_setup() -> Result<(), String> {
     if !Path::new(SETUP).exists() {
         return Ok(());
     }
-    let mut child = std::process::Command::new(SETUP)
+    run_setup_at(SETUP).await.map_err(|(_, e)| e)
+}
+
+/// Runs a modem's setup program and waits for it, at most 60 s. A failure
+/// comes with its exit code, if it exited.
+pub(crate) async fn run_setup_at(setup: &str) -> Result<(), (Option<i32>, String)> {
+    let name = Path::new(setup)
+        .file_name()
+        .map_or(setup.into(), |n| n.to_string_lossy());
+    let mut child = std::process::Command::new(setup)
         .stdin(Stdio::null())
         .spawn()
-        .map_err(|e| format!("{SETUP}: {e}"))?;
+        .map_err(|e| (None, format!("{setup}: {e}")))?;
     let pid = child.id() as libc::pid_t;
     let wait = blocking::unblock(move || child.wait());
     let timeout = async {
@@ -694,15 +703,15 @@ pub(crate) async fn run_setup() -> Result<(), String> {
     };
     match future::or(async { Some(wait.await) }, timeout).await {
         Some(Ok(status)) if status.success() => Ok(()),
-        Some(Ok(status)) => Err(format!("modem-setup: {status}")),
-        Some(Err(e)) => Err(format!("modem-setup: {e}")),
+        Some(Ok(status)) => Err((status.code(), format!("{name}: {status}"))),
+        Some(Err(e)) => Err((None, format!("{name}: {e}"))),
         None => {
             // SAFETY: plain kill(2). The waiting thread still holds the child,
             // so the pid cannot have been reused.
             unsafe { libc::kill(pid, libc::SIGKILL) };
-            Err(format!(
-                "modem-setup still running after {} s",
-                SETUP_TIMEOUT.as_secs()
+            Err((
+                None,
+                format!("{name} still running after {} s", SETUP_TIMEOUT.as_secs()),
             ))
         }
     }

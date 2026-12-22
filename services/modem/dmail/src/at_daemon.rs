@@ -21,7 +21,7 @@ use futures_lite::{StreamExt, future};
 
 use crate::bus::{Call, Command, Error, LocationProps, ModemProps, now};
 use crate::config::{self, AtConfig};
-use crate::daemon::Daemon;
+use crate::daemon::{self, Daemon};
 use crate::netlink::{self, Netlink, RouteWatch};
 use crate::sms::pdu;
 use crate::{apn, resolved};
@@ -1085,6 +1085,104 @@ struct AtLife {
 enum End {
     Stop,
     Restart,
+    /// `setup` says there is no modem in this boot.
+    NoModem(String),
+}
+
+/// `setup`'s exit code for "no modem in this boot".
+const NO_MODEM_EXIT: i32 = 3;
+/// Then dmail tries again after this long, or when asked to restart.
+const NO_MODEM_WAIT: Duration = Duration::from_secs(600);
+
+/// While there is no modem: answers what it can, until the wait is over or
+/// a restart is asked for (true), or dmail is told to stop (false).
+async fn idle(d: &mut Daemon<'_>, wait: Duration) -> bool {
+    enum Idle {
+        Cmd(Command),
+        Over,
+        Stop,
+    }
+    let until = Instant::now() + wait;
+    let no = || Error::NotReady("no modem in this boot".into());
+    loop {
+        let next = {
+            let commands = &d.commands;
+            let signals = &mut d.signals;
+            future::or(
+                future::or(
+                    async { commands.recv().await.map_or(Idle::Stop, Idle::Cmd) },
+                    async {
+                        signals.next().await;
+                        Idle::Stop
+                    },
+                ),
+                async {
+                    Timer::at(until).await;
+                    Idle::Over
+                },
+            )
+            .await
+        };
+        let cmd = match next {
+            Idle::Cmd(cmd) => cmd,
+            Idle::Over => return true,
+            Idle::Stop => return false,
+        };
+        let failed = |d: &Daemon<'_>, radio: bool| {
+            d.publish_modem(&ModemProps {
+                state: if radio { "failed" } else { "off" }.into(),
+                radio_powered: radio,
+                ..ModemProps::starting(d.settings.sim_slot)
+            });
+        };
+        match cmd {
+            Command::UnlockPin(_, reply)
+            | Command::Reconnect(reply)
+            | Command::RestartRadio(reply)
+            | Command::Answer(_, reply)
+            | Command::Hangup(_, reply)
+            | Command::SendDtmf(_, _, reply)
+            | Command::Hold(_, _, reply)
+            | Command::LocationStart(_, reply) => {
+                let _ = reply.try_send(Err(no()));
+            }
+            Command::Dial(_, reply) => {
+                let _ = reply.try_send(Err(no()));
+            }
+            Command::SetData(on, reply) => {
+                d.settings.data_enabled = on;
+                d.save(config::DATA_ENABLED, on.into());
+                let _ = reply.try_send(Ok(()));
+                d.publish_data(if on { "failed" } else { "off" });
+            }
+            Command::SetRadioPower(on, reply) => {
+                d.settings.radio_enabled = on;
+                d.save(config::RADIO_ENABLED, on.into());
+                let _ = reply.try_send(Ok(()));
+                failed(d, on);
+            }
+            Command::Restart(reply) => {
+                let _ = reply.try_send(Ok(()));
+                log("starting the modem over, as asked");
+                return true;
+            }
+            Command::SetSimSlot(slot, reply) => {
+                d.set_sim_slot(slot);
+                let _ = reply.try_send(Ok(()));
+                failed(d, d.settings.radio_enabled);
+            }
+            Command::SetDeliveryReports(on, reply) => d.set_delivery_reports(on, reply).await,
+            Command::Send(id) => daemon::fail_send(&d.bus, &d.store, id).await,
+            Command::LocationStop(name, reply) => {
+                d.location.remove(&name);
+                let _ = reply.try_send(Ok(()));
+            }
+            Command::NameLost(name) => {
+                d.location.remove(&name);
+            }
+            Command::Unlocked => {}
+        }
+    }
 }
 
 async fn wait_modem_ready(sysfs: &str) -> Result<(), String> {
@@ -1118,6 +1216,25 @@ pub async fn run(mut d: Daemon<'_>) -> Result<(), String> {
             Ok(End::Stop) => return Ok(()),
             Ok(End::Restart) => {
                 log("restarting modem backend as asked");
+                crashes.clear();
+            }
+            Ok(End::NoModem(why)) => {
+                log(format!(
+                    "failed: no modem in this boot ({why}), next try in {} s",
+                    NO_MODEM_WAIT.as_secs()
+                ));
+                d.bus.publish_modem(&ModemProps {
+                    state: "failed".into(),
+                    radio_powered: d.settings.radio_enabled,
+                    ..ModemProps::starting(d.settings.sim_slot)
+                });
+                d.bus.update_data(|p| {
+                    p.end_session();
+                    p.state = "failed".into();
+                });
+                if !idle(&mut d, NO_MODEM_WAIT).await {
+                    return Ok(());
+                }
                 crashes.clear();
             }
             Err(e) => {
@@ -1176,6 +1293,15 @@ async fn life(
         .into();
     });
 
+    if let Some(setup) = &cfg.setup {
+        match daemon::run_setup_at(setup).await {
+            Ok(()) => {}
+            Err((Some(NO_MODEM_EXIT), _)) => {
+                return Ok(End::NoModem(format!("{setup}: exit 3")));
+            }
+            Err((_, e)) => return Err(e),
+        }
+    }
     if let Some(sysfs) = &cfg.modem_sysfs {
         log(format!("waiting for modem ready ({sysfs})"));
         wait_modem_ready(sysfs).await?;

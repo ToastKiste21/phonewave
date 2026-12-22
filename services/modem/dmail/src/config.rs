@@ -87,6 +87,11 @@ pub struct AtConfig {
     /// go on stays off until it is asked for again.
     #[serde(default)]
     pub radio_after_pin: bool,
+    /// A program, by absolute path, that dmail runs at the start of each
+    /// life of the modem, before it waits for `modem_sysfs`, and kills
+    /// after 60 s. Exit 0: go on. Exit 3: there is no modem in this boot,
+    /// dmail tries again after 10 minutes. Anything else: a failure.
+    pub setup: Option<String>,
 }
 
 /// The phone as its stock Android names it, from the build's properties.
@@ -263,6 +268,12 @@ impl Device {
             if at.port.is_empty() || at.interface.is_empty() {
                 return Err(format!(
                     "{}: [at] requires non-empty port and interface",
+                    path.display()
+                ));
+            }
+            if at.setup.as_deref().is_some_and(|s| !s.starts_with('/')) {
+                return Err(format!(
+                    "{}: setup must be an absolute path",
                     path.display()
                 ));
             }
@@ -495,6 +506,26 @@ ims_apn = "VZWIMS"
         assert_eq!(at.attach_apn, None);
         assert!(!at.keep_modem_settings && !at.keep_sim_messages);
         assert!(!at.strict_sim && !at.radio_after_pin);
+        assert_eq!(at.setup, None);
+    }
+
+    #[test]
+    fn checks_the_setup_program() {
+        let path = std::env::temp_dir().join(format!("dmail-at-setup-{}.toml", std::process::id()));
+        let at = "[at]\nport = \"/dev/wwan0at0\"\ninterface = \"ccmni0\"\n";
+        fs::write(
+            &path,
+            format!("{at}setup = \"/usr/lib/example/modem-setup\"\n"),
+        )
+        .unwrap();
+        let device = Device::load(&path).unwrap();
+        assert_eq!(
+            device.at.unwrap().setup.as_deref(),
+            Some("/usr/lib/example/modem-setup")
+        );
+        fs::write(&path, format!("{at}setup = \"modem-setup\"\n")).unwrap();
+        assert!(Device::load(&path).is_err());
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
