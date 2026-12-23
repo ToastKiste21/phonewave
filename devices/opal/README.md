@@ -30,8 +30,8 @@ linux-perpetua's `devices/boot/android-v2` (without `--dtb`) and `--tail`.
 through the footer at the very end of the partition, so the image always
 fills the whole 128 MiB. A shorter image, or one without the footer, makes
 LK restart in a loop and show nothing. For a gzip kernel `android-v2` writes
-an unsigned footer (algorithm `NONE`); whether this phone's LK, unlocked,
-starts such an image has not been tried yet.
+an unsigned footer (algorithm `NONE`), and this phone's LK, unlocked,
+starts such an image.
 
 Vendor firmware is not packed into `boot.img`: in early userspace the
 shared `image/stock-firmware`, as `boot/tail/stock-firmware.conf` says,
