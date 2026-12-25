@@ -27,6 +27,8 @@ pub struct Info {
     pub height: u32,
     pub lens: bool,
     pub tuned: bool,
+    /// braun can send its frames as video (`Request::Record`).
+    pub video: bool,
 }
 
 fn proxy() -> zbus::Result<zbus::blocking::Proxy<'static>> {
@@ -71,6 +73,7 @@ pub fn cameras() -> zbus::Result<Vec<Info>> {
                 height: number("height"),
                 lens: flag("lens"),
                 tuned: flag("tuned"),
+                video: flag("video"),
             }
         })
         .collect())
@@ -81,6 +84,8 @@ pub struct Session {
     socket: OwnedFd,
     /// The open camera's preview slots, and their size.
     frames: Option<(Shared, usize)>,
+    /// The video's slots, and a frame's bytes.
+    video: Option<(Shared, usize)>,
 }
 
 impl Session {
@@ -89,6 +94,7 @@ impl Session {
         Ok(Self {
             socket: socket.into(),
             frames: None,
+            video: None,
         })
     }
 
@@ -102,12 +108,14 @@ impl Session {
     }
 
     /// The next reply; without `wait`, `None` when there is none yet. On
-    /// `Opened`, the camera's preview slots are mapped for `frame`.
+    /// `Opened`, the camera's preview slots are mapped for `frame`; on
+    /// `Recording`, the video's for `video`.
     pub fn next(&mut self, wait: bool) -> io::Result<Option<Reply>> {
         loop {
             let Some((bytes, fds)) = proto::recv(self.socket.as_fd(), wait)? else {
                 return Ok(None);
             };
+            let mut fds = fds.into_iter();
             let Some(reply) = Reply::decode(&bytes) else {
                 continue;
             };
@@ -116,11 +124,27 @@ impl Session {
             } = reply
             {
                 let fd = fds
-                    .into_iter()
                     .next()
                     .ok_or_else(|| io::Error::other("braun opened a camera without its frames"))?;
                 let slot_bytes = slot_bytes as usize;
                 self.frames = Some((Shared::open(fd, slots as usize * slot_bytes)?, slot_bytes));
+            }
+            if let Reply::Recording {
+                width,
+                height,
+                slots,
+                slot_bytes,
+                ..
+            } = reply
+            {
+                let fd = fds
+                    .next()
+                    .ok_or_else(|| io::Error::other("braun records without its frames"))?;
+                let slot_bytes = slot_bytes as usize;
+                if proto::nv12_bytes(width, height) != slot_bytes {
+                    return Err(io::Error::other("braun records at another size than it says"));
+                }
+                self.video = Some((Shared::open(fd, slots as usize * slot_bytes)?, slot_bytes));
             }
             return Ok(Some(reply));
         }
@@ -135,5 +159,12 @@ impl Session {
             return None;
         }
         shared.read(slot as usize * slot_bytes, length)
+    }
+
+    /// The video frame a `Video` reply names, NV12. Hand the slot back with
+    /// `Request::ReleaseVideo` once it is read.
+    pub fn video(&self, slot: u32) -> Option<&[u8]> {
+        let (shared, slot_bytes) = self.video.as_ref()?;
+        shared.read(slot as usize * slot_bytes, *slot_bytes)
     }
 }

@@ -1,4 +1,5 @@
-//! braunctl: what braun finds, and a preview frame or a photo through it.
+//! braunctl: what braun finds, and a preview frame, a photo or a video
+//! through it.
 
 use std::os::fd::AsFd;
 use std::process::ExitCode;
@@ -7,12 +8,16 @@ use std::time::{Duration, Instant};
 use braun::camera;
 use braun::client::{self, Session};
 use braun::proto::{Reply, Request};
+use braun::record::{self, Recorder};
 
 const USAGE: &str = "usage:
   braunctl list               the cameras, found here without the daemon
   braunctl cameras            the cameras braun offers
   braunctl preview ID FILE    one preview frame, as a PPM
-  braunctl shot ID FILE       a photo, as a JPEG";
+  braunctl shot ID FILE       a photo, as a JPEG
+  braunctl record ID FILE SECONDS [WIDTHxHEIGHT] [--silent]
+                              a video with the microphone, as an MP4; 1280x720
+                              unless told otherwise";
 
 /// Frames to stream before a preview or a photo, so exposure, white
 /// balance and focus have settled.
@@ -29,6 +34,7 @@ fn main() -> ExitCode {
         ["cameras"] => cameras(),
         ["preview", id, file] => preview(id, file),
         ["shot", id, file] => shot(id, file),
+        ["record", id, file, seconds, options @ ..] => record(id, file, seconds, options),
         _ => Err(USAGE.to_string()),
     };
     match result {
@@ -131,6 +137,9 @@ fn cameras() -> Result<(), String> {
             if camera.lens { ", focus" } else { "" },
             if camera.tuned { ", tuned" } else { "" }
         );
+        if camera.video {
+            println!("  records video");
+        }
     }
     Ok(())
 }
@@ -225,4 +234,77 @@ fn shot(id: &str, file: &str) -> Result<(), String> {
         }
     }
     Err("no photo after a minute".into())
+}
+
+fn record(id: &str, file: &str, seconds: &str, options: &[&str]) -> Result<(), String> {
+    let seconds: f32 = seconds.parse().map_err(|_| USAGE.to_string())?;
+    let (mut size, mut sound) = ((1280, 720), true);
+    for option in options {
+        if *option == "--silent" {
+            sound = false;
+            continue;
+        }
+        let (width, height) = option.split_once('x').ok_or(USAGE)?;
+        size = width.parse().ok().zip(height.parse().ok()).ok_or(USAGE)?;
+    }
+    let mut session = Session::connect().map_err(|error| format!("braun: {error}"))?;
+    settled(&mut session, id)?;
+    let ask = |session: &Session, request| {
+        session
+            .send(&request, &[])
+            .map_err(|error| error.to_string())
+    };
+    ask(&session, Request::Record(Some(size)))?;
+    let mut recorder: Option<Recorder> = None;
+    let mut ends = Instant::now() + Duration::from_secs(5);
+    let mut previews = 0;
+    while Instant::now() < ends && !recorder.as_ref().is_some_and(Recorder::failed) {
+        match session.next(true).map_err(|error| error.to_string())? {
+            Some(Reply::Frame { slot, .. }) => {
+                previews += 1;
+                ask(&session, Request::Release(slot))?;
+            }
+            Some(Reply::Recording {
+                width,
+                height,
+                rotation,
+                ..
+            }) => {
+                let options = record::Options {
+                    path: file.into(),
+                    width,
+                    height,
+                    rotation,
+                    sound,
+                };
+                recorder = Some(Recorder::start(&options).map_err(|error| error.to_string())?);
+                previews = 0;
+            }
+            Some(Reply::Video { slot, time }) => {
+                if let (Some(recorder), Some(nv12)) = (&mut recorder, session.video(slot)) {
+                    if !recorder.started() {
+                        ends = Instant::now() + Duration::from_secs_f32(seconds);
+                    }
+                    recorder.frame(time, nv12);
+                }
+                ask(&session, Request::ReleaseVideo(slot))?;
+            }
+            Some(Reply::RecordFailed(error)) | Some(Reply::Failed(_, error)) => return Err(error),
+            Some(_) | None => {}
+        }
+    }
+    let recorder = recorder.ok_or("braun does not answer: it may know no video")?;
+    ask(&session, Request::Record(None))?;
+    let stopped = Instant::now();
+    let summary = recorder.stop().wait()?;
+    println!(
+        "{file}: {} frames in {:.2} s ({:.1} a second), {} left out, {}; {previews} previews; written {:.2} s after the end",
+        summary.frames,
+        summary.seconds,
+        summary.frames.saturating_sub(1) as f32 / summary.seconds.max(0.001),
+        summary.dropped,
+        if summary.sound { "with sound" } else { "silent" },
+        stopped.elapsed().as_secs_f32()
+    );
+    Ok(())
 }

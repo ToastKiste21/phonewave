@@ -107,6 +107,20 @@ with the look, and the tone. The same pass gathers the statistics:
 - **Zoom:** crops the middle `1 / zoom` of the frame, in the preview, its
   metering and the photo.
 
+## Video
+
+While a client records, every frame is also rendered as video, on the GPU only
+(`video.wgsl`): the middle of what the preview shows at the video's aspect
+ratio, scaled between the nearest cells, with the preview's exposure, white
+balance, matrix and tone, as NV12 (BT.709, limited range). It stays as the
+sensor lies and is not mirrored; `Recording` says how far a player has to turn
+it. The largest is 1920x1080. A photo cannot be taken meanwhile: its burst would
+stop the video for a second.
+
+braun does not encode. `braun::record`, for clients, does: it puts the frames
+and the microphone (`parec`) on one clock and has `ffmpeg` write an MP4 with
+libx264 and AAC. `braun --no-video` offers no video.
+
 ## Photo
 
 A shot takes a bracketed raw burst around the exposure auto exposure chose:
@@ -161,7 +175,7 @@ root, the `video` group, and the user of an active local session.
 
 | Member | Type | Meaning |
 |---|---|---|
-| `Cameras` | `aa{sv}` | Each camera: `id`, `name`, `facing` (`front`, `back`, `external`), `role` (empty when the device does not say), `zoom` (only when the device says; 1 for the main camera), `width` and `height` upright, `lens` (it can focus), `tuned` (it has a calibration) |
+| `Cameras` | `aa{sv}` | Each camera: `id`, `name`, `facing` (`front`, `back`, `external`), `role` (empty when the device does not say), `zoom` (only when the device says; 1 for the main camera), `width` and `height` upright, `lens` (it can focus), `tuned` (it has a calibration), `video` (it can record) |
 | `Connect()` | `h` | A session socket of the caller's own |
 
 A session is a `SOCK_SEQPACKET` socket, one message a packet,
@@ -177,6 +191,8 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Shoot(shot)` with a file, or a file, a raw file and a notes file | Take photo `shot` into the file |
 | `Shoot(shot)` with `width` and `height` after the shot, and a file | Take photo `shot` into the file at that size: the middle of the frame at its aspect ratio, scaled |
 | `Release(slot)` | The preview in `slot` is read |
+| `Record(width, height)` | Send every frame as video too, at this size as the sensor lies; `Record(0, 0)` stops |
+| `ReleaseVideo(slot)` | The video frame in `slot` is read |
 
 | Reply | Meaning |
 |---|---|
@@ -185,6 +201,9 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Captured(shot)` | The burst is in; the photo is developing |
 | `Saved(shot)` | The photo is written |
 | `Failed(shot, text)` | Photo `shot` failed; for 0, the camera did and is closed |
+| `Recording(width, height, rotation, slots, slot_bytes)` with a memfd | Video frames come in `slots` slots of the memfd, NV12, rows packed; a player turns them `rotation` degrees clockwise |
+| `Video(slot, time)` | A video frame in `slot`, taken at `time` microseconds of the monotonic clock. braun leaves a frame out while every slot is unread |
+| `RecordFailed(text)` | No video, or no more of it; the camera goes on |
 
 One camera streams at a time. The session that opens one last takes it,
 and the one streaming hears `Failed(0, "another app took the camera")`.
@@ -194,6 +213,7 @@ braunctl list
 braunctl cameras
 braunctl preview ov50e40 frame.ppm
 braunctl shot ov50e40 photo.jpg
+braunctl record ov50e40 video.mp4 10
 ```
 
 `list` finds the cameras itself, without the daemon; the others go through

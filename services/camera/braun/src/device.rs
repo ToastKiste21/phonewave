@@ -44,6 +44,8 @@ pub struct Frame<'a> {
     pub index: usize,
     pub data: &'a [u8],
     pub stride: usize,
+    /// When it was taken, microseconds of the monotonic clock.
+    pub time: u64,
 }
 
 pub struct Device {
@@ -281,6 +283,7 @@ impl Device {
         let mut buffer = self.buffer(0, &mut planes);
         ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut buffer)?;
         let mut index = buffer.index;
+        let mut taken = buffer.timestamp;
         if drain {
             for _ in 0..self.buffers.len() {
                 poll.revents = 0;
@@ -292,6 +295,7 @@ impl Device {
                 let mut next = self.buffer(0, &mut planes);
                 ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut next)?;
                 index = next.index;
+                taken = next.timestamp;
             }
         }
         self.held = Some(index);
@@ -304,6 +308,7 @@ impl Device {
             index: index as usize,
             data,
             stride: self.stride,
+            time: micros(taken),
         })
     }
 
@@ -342,6 +347,14 @@ impl Device {
             None => Ok(()),
         }
     }
+}
+
+/// A driver's timestamp, microseconds; now for a driver that sets none.
+fn micros(taken: libc::timeval) -> u64 {
+    if taken.tv_sec == 0 && taken.tv_usec == 0 {
+        return crate::record::now();
+    }
+    taken.tv_sec as u64 * 1_000_000 + taken.tv_usec as u64
 }
 
 impl Drop for Device {

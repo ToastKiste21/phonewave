@@ -26,6 +26,12 @@ pub enum Request {
     Shoot(u32, Option<(u32, u32)>),
     /// The client has read the frame in this slot.
     Release(u32),
+    /// Send every frame as video too, `width` x `height` as the sensor lies:
+    /// the middle of what the preview shows at that aspect ratio. With no
+    /// size, stop. Only a braun whose cameras say `video` knows it.
+    Record(Option<(u32, u32)>),
+    /// The client has read the video frame in this slot.
+    ReleaseVideo(u32),
 }
 
 /// What braun says.
@@ -54,6 +60,23 @@ pub enum Reply {
     Saved(u32),
     /// Photo `shot` failed, or, for 0, the camera did: it is closed.
     Failed(u32, String),
+    /// Video frames follow, in `slots` slots of `slot_bytes` each in the
+    /// memory beside this message: NV12, BT.709 at limited range, rows
+    /// packed, `width` x `height` as the sensor lies. A player has to turn
+    /// them `rotation` degrees clockwise to have them upright on the phone
+    /// held upright. They are not mirrored.
+    Recording {
+        width: u32,
+        height: u32,
+        rotation: u32,
+        slots: u32,
+        slot_bytes: u32,
+    },
+    /// A video frame in `slot`, taken at `time` microseconds of the
+    /// monotonic clock.
+    Video { slot: u32, time: u64 },
+    /// No video, or no more of it, and why; the camera goes on.
+    RecordFailed(String),
 }
 
 /// The most descriptors beside one message.
@@ -112,6 +135,16 @@ impl Request {
                 out.push(6);
                 out.extend_from_slice(&slot.to_le_bytes());
             }
+            Request::Record(size) => {
+                out.push(7);
+                let (width, height) = size.unwrap_or_default();
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
+            }
+            Request::ReleaseVideo(slot) => {
+                out.push(8);
+                out.extend_from_slice(&slot.to_le_bytes());
+            }
         }
         out
     }
@@ -133,6 +166,11 @@ impl Request {
                 )
             }
             6 => Request::Release(reader.u32()?),
+            7 => {
+                let size = (reader.u32()?, reader.u32()?);
+                Request::Record((size != (0, 0)).then_some(size))
+            }
+            8 => Request::ReleaseVideo(reader.u32()?),
             _ => return None,
         })
     }
@@ -179,12 +217,28 @@ impl Reply {
             Reply::Failed(shot, text) => {
                 out.push(5);
                 out.extend_from_slice(&shot.to_le_bytes());
-                // A message is one packet: keep the text within it.
-                let mut end = text.len().min(MAX_MESSAGE - 8);
-                while !text.is_char_boundary(end) {
-                    end -= 1;
+                out.extend_from_slice(within(text));
+            }
+            Reply::Recording {
+                width,
+                height,
+                rotation,
+                slots,
+                slot_bytes,
+            } => {
+                out.push(6);
+                for value in [width, height, rotation, slots, slot_bytes] {
+                    out.extend_from_slice(&value.to_le_bytes());
                 }
-                out.extend_from_slice(&text.as_bytes()[..end]);
+            }
+            Reply::Video { slot, time } => {
+                out.push(7);
+                out.extend_from_slice(&slot.to_le_bytes());
+                out.extend_from_slice(&time.to_le_bytes());
+            }
+            Reply::RecordFailed(text) => {
+                out.push(8);
+                out.extend_from_slice(within(text));
             }
         }
         out
@@ -210,9 +264,35 @@ impl Reply {
             3 => Reply::Captured(reader.u32()?),
             4 => Reply::Saved(reader.u32()?),
             5 => Reply::Failed(reader.u32()?, reader.rest()),
+            6 => Reply::Recording {
+                width: reader.u32()?,
+                height: reader.u32()?,
+                rotation: reader.u32()?,
+                slots: reader.u32()?,
+                slot_bytes: reader.u32()?,
+            },
+            7 => Reply::Video {
+                slot: reader.u32()?,
+                time: reader.u64()?,
+            },
+            8 => Reply::RecordFailed(reader.rest()),
             _ => return None,
         })
     }
+}
+
+/// As much of `text` as goes in a message, which is one packet.
+fn within(text: &str) -> &[u8] {
+    let mut end = text.len().min(MAX_MESSAGE - 8);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text.as_bytes()[..end]
+}
+
+/// The bytes of an NV12 frame of `width` x `height`, both even, rows packed.
+pub fn nv12_bytes(width: u32, height: u32) -> usize {
+    width as usize * height as usize * 3 / 2
 }
 
 /// A connected pair of session sockets.
@@ -454,6 +534,9 @@ mod tests {
             Request::Shoot(7, None),
             Request::Shoot(8, Some((1440, 1080))),
             Request::Release(2),
+            Request::Record(Some((1280, 720))),
+            Request::Record(None),
+            Request::ReleaseVideo(3),
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
@@ -474,6 +557,18 @@ mod tests {
             Reply::Captured(3),
             Reply::Saved(3),
             Reply::Failed(0, "OV50E40: no frame from the sensor".into()),
+            Reply::Recording {
+                width: 1280,
+                height: 720,
+                rotation: 90,
+                slots: 6,
+                slot_bytes: 1_382_400,
+            },
+            Reply::Video {
+                slot: 5,
+                time: 1 << 45,
+            },
+            Reply::RecordFailed("no GPU".into()),
         ] {
             assert_eq!(Reply::decode(&reply.encode()), Some(reply));
         }

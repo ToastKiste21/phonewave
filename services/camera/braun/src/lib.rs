@@ -6,6 +6,7 @@
 
 pub mod client;
 pub mod proto;
+pub mod record;
 
 #[cfg(feature = "service")]
 pub mod bus;

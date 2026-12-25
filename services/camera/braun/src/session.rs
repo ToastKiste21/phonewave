@@ -9,12 +9,12 @@ use std::fs::File;
 use std::io::Write;
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::camera::{self, Camera, Lens};
 use crate::device::Device;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, GpuSession};
 use crate::isp::{self, Exposure, Rendering, Tone};
 use crate::photo::{self, Group};
 use crate::proto::{self, Reply, Request, Shared};
@@ -35,6 +35,8 @@ const FINE: u32 = 16;
 const TRAVEL: u32 = 1023;
 /// Preview slots: one being written, one with the client, one spare.
 const SLOTS: usize = 3;
+/// Video slots: a fifth of a second for a client that is held up.
+const VIDEO_SLOTS: usize = 6;
 
 /// Held by the session streaming.
 static HARDWARE: Mutex<()> = Mutex::new(());
@@ -45,11 +47,25 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 static FOUND: Mutex<Option<Arc<Vec<Arc<Camera>>>>> = Mutex::new(None);
 /// Shared Vulkan compute context, initialized once on first camera open.
 static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
+/// No video is offered (braun --no-video).
+static NO_VIDEO: AtomicBool = AtomicBool::new(false);
 
 /// Previews on the CPU only, never on Vulkan (braun --cpu); before any
 /// camera opens.
 pub fn cpu_only() {
     let _ = GPU.set(None);
+}
+
+/// Offers no video (braun --no-video); before any client asks.
+pub fn no_video() {
+    NO_VIDEO.store(true, Ordering::Relaxed);
+}
+
+/// Whether clients can record: only the GPU renders video. Until a camera
+/// has opened, no one knows whether there is one, and asking for the cameras
+/// is no reason to wake it: then recording may still fail.
+pub fn records() -> bool {
+    !NO_VIDEO.load(Ordering::Relaxed) && !matches!(GPU.get(), Some(None))
 }
 
 fn gpu() -> Option<Arc<Gpu>> {
@@ -181,6 +197,13 @@ struct Session {
     zoom: f32,
 }
 
+/// A video being recorded: the frames' slots, and which the client has.
+struct Recording {
+    shared: Shared,
+    held: [bool; VIDEO_SLOTS],
+    slot_bytes: usize,
+}
+
 /// Sends `reply` on `socket`; a client that left hears nothing.
 fn tell(socket: &OwnedFd, reply: &Reply) {
     let _ = proto::send(socket.as_fd(), &reply.encode(), &[]);
@@ -228,7 +251,17 @@ impl Session {
                     &self.socket,
                     &Reply::Failed(shot, "no camera is open".into()),
                 ),
-                Request::Close | Request::Focus(..) | Request::Release(_) => {}
+                Request::Record(Some(_)) => {
+                    tell(
+                        &self.socket,
+                        &Reply::RecordFailed("no camera is open".into()),
+                    );
+                }
+                Request::Close
+                | Request::Focus(..)
+                | Request::Release(_)
+                | Request::Record(None)
+                | Request::ReleaseVideo(_) => {}
             }
         }
     }
@@ -291,6 +324,7 @@ impl Session {
         let tone = Tone::new();
         let mut since_exposure = 0;
         let mut sequence = 0u64;
+        let mut recording: Option<Recording> = None;
         loop {
             if WANTED.load(Ordering::SeqCst) != self.id {
                 tell(
@@ -320,6 +354,30 @@ impl Session {
                             *held = false;
                         }
                     }
+                    Request::Record(size) => {
+                        recording = None;
+                        if let Some(gpu) = &mut gpu_session {
+                            gpu.stop_recording();
+                        }
+                        if let Some(size) = size {
+                            match self.record(size, &camera, gpu_session.as_mut()) {
+                                Ok(started) => recording = Some(started),
+                                Err(error) => tell(&self.socket, &Reply::RecordFailed(error)),
+                            }
+                        }
+                    }
+                    Request::ReleaseVideo(slot) => {
+                        if let Some(recording) = &mut recording
+                            && let Some(held) = recording.held.get_mut(slot as usize)
+                        {
+                            *held = false;
+                        }
+                    }
+                    // The burst would stop the video for a second.
+                    Request::Shoot(shot, _) if recording.is_some() => tell(
+                        &self.socket,
+                        &Reply::Failed(shot, "a video is being recorded".into()),
+                    ),
                     Request::Shoot(shot, size) => {
                         self.shoot(shot, size, fds, &mut device, exposure, &rendering)
                             .map_err(failed)?;
@@ -333,6 +391,7 @@ impl Session {
             }
 
             let frame = device.latest_frame().map_err(failed)?;
+            let (frame_index, frame_time) = (frame.index, frame.time);
             let mut cpu_preview = None;
             let (bgra, pw, ph, stats) = if let Some(gs) = &mut gpu_session {
                 match gs.preview(
@@ -378,6 +437,8 @@ impl Session {
                 let preview = cpu_preview.insert(preview);
                 (preview.bgra.as_slice(), w, h, stats)
             };
+            // How the preview was rendered, for the video of the same frame.
+            let shown = (rendering, exposure.digital);
             since_exposure += 1;
             if since_exposure >= AE_EVERY
                 && let Some(next) = isp::meter(&stats, exposure, &camera)
@@ -410,7 +471,68 @@ impl Session {
                     return Ok(Stop::Gone);
                 }
             }
+            // After the preview, so recording never holds that up. The raw
+            // frame is still ours: it goes back with the next `latest_frame`.
+            if let Some(active) = &mut recording
+                && let Some(slot) = active.held.iter().position(|held| !held)
+            {
+                let frame = gpu_session
+                    .as_mut()
+                    .ok_or_else(|| "the GPU failed".to_string())
+                    .and_then(|gpu| gpu.video(frame_index, &camera, &shown.0, shown.1, self.zoom));
+                match frame {
+                    Ok(nv12) => {
+                        if active.shared.write(slot * active.slot_bytes, nv12) {
+                            active.held[slot] = true;
+                            let video = Reply::Video {
+                                slot: slot as u32,
+                                time: frame_time,
+                            };
+                            if proto::send(self.socket.as_fd(), &video.encode(), &[]).is_err() {
+                                return Ok(Stop::Gone);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("braun: {}: recording failed ({error})", camera.id);
+                        tell(&self.socket, &Reply::RecordFailed(error));
+                        recording = None;
+                    }
+                }
+            }
         }
+    }
+
+    /// Starts a video of `size` and tells the client where its frames come.
+    fn record(
+        &self,
+        (width, height): (u32, u32),
+        camera: &Camera,
+        gpu: Option<&mut GpuSession>,
+    ) -> Result<Recording, String> {
+        if !records() {
+            return Err("this braun records no video".into());
+        }
+        let gpu = gpu.ok_or("no GPU to render the video")?;
+        gpu.record(width, height)?;
+        let slot_bytes = proto::nv12_bytes(width, height);
+        let shared = Shared::create(VIDEO_SLOTS * slot_bytes)
+            .map_err(|error| format!("memory for the video: {error}"))?;
+        let reply = Reply::Recording {
+            width,
+            height,
+            rotation: camera.rotation,
+            slots: VIDEO_SLOTS as u32,
+            slot_bytes: slot_bytes as u32,
+        };
+        proto::send(self.socket.as_fd(), &reply.encode(), &[shared.fd()])
+            .map_err(|error| error.to_string())?;
+        eprintln!("braun: {}: recording {width}x{height}", camera.id);
+        Ok(Recording {
+            shared,
+            held: [false; VIDEO_SLOTS],
+            slot_bytes,
+        })
     }
 
     /// Takes photo `shot`: keeps the raw frame if asked, takes the burst,

@@ -1,21 +1,28 @@
-//! Vulkan compute preview ISP for braun.
+//! Vulkan compute ISP for braun: the preview, and video while recording.
 //!
-//! Compiles `preview.wgsl` to SPIR-V once at startup, imports V4L2 capture
+//! Compiles `preview.wgsl` to SPIR-V once at startup and `video.wgsl` once
+//! something records, imports V4L2 capture
 //! buffers directly via DMA-BUF (`VK_KHR_external_memory_fd` +
 //! `VK_EXT_external_memory_dma_buf`) when available, and falls back to a
 //! persistent host-visible upload buffer otherwise.
 
 use std::ffi::{CStr, CString};
 use std::os::fd::RawFd;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 
 use crate::camera::{Camera, Pipeline, SHADING_NODES, turned};
 use crate::isp::{self, CLIP_RAMP, PREVIEW_CELLS, Rendering, Stats, Tone, ZONES_X, ZONES_Y};
+use crate::proto::nv12_bytes;
 
 const SHADER_WGSL: &str = include_str!("preview.wgsl");
 const WORKGROUP_SIZE: u32 = 16;
+const VIDEO_WGSL: &str = include_str!("video.wgsl");
+/// What a workgroup of `video.wgsl` covers, across and down.
+const VIDEO_WORKGROUP: (u32, u32) = (32, 16);
+/// The largest video, in pixels across and down.
+const MAX_VIDEO: (u32, u32) = (1920, 1080);
 const STATS_U32S: usize = 256 + ZONES_X * ZONES_Y * 4 + 1;
 
 #[repr(C)]
@@ -36,10 +43,29 @@ struct Params {
 
 const _: () = assert!(size_of::<Params>() == 3696);
 
-/// Compiles `preview.wgsl` into SPIR-V 1.3 words for Vulkan 1.1.
-fn compile_shader() -> Result<Vec<u32>, String> {
-    let module = naga::front::wgsl::parse_str(SHADER_WGSL)
-        .map_err(|err| format!("wgsl parse failed: {}", err.emit_to_string(SHADER_WGSL)))?;
+/// `video.wgsl`'s parameters.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VideoParams {
+    dims0: [u32; 4],
+    dims1: [u32; 4],
+    window: [f32; 4],
+    cell_dx: [u32; 4],
+    cell_dy: [u32; 4],
+    levels: [f32; 4],
+    wb_dig: [f32; 4],
+    ccm0: [f32; 4],
+    ccm1: [f32; 4],
+    ccm2: [f32; 4],
+    shading: [[f32; 4]; SHADING_NODES],
+}
+
+const _: () = assert!(size_of::<VideoParams>() == 3696);
+
+/// Compiles a shader into SPIR-V 1.3 words for Vulkan 1.1.
+fn compile_shader(source: &str) -> Result<Vec<u32>, String> {
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|err| format!("wgsl parse failed: {}", err.emit_to_string(source)))?;
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
@@ -69,6 +95,8 @@ pub struct Gpu {
     descriptor_set_layout: vk::DescriptorSetLayout,
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    /// `video.wgsl`'s, once something recorded.
+    video_pipeline: OnceLock<Result<vk::Pipeline, String>>,
     tone_buffer: vk::Buffer,
     tone_memory: vk::DeviceMemory,
     tone_size: vk::DeviceSize,
@@ -84,8 +112,6 @@ unsafe impl Sync for Gpu {}
 impl Gpu {
     /// Initializes Vulkan on the first hardware GPU with a compute queue.
     pub fn new() -> Result<Arc<Self>, String> {
-        let spirv = compile_shader()?;
-
         // SAFETY: dynamically loads libvulkan.so.1 via ash.
         let entry = unsafe { ash::Entry::load() }.map_err(|err| format!("load vulkan: {err}"))?;
 
@@ -227,27 +253,7 @@ impl Gpu {
             let pipeline_layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
                 .map_err(|err| format!("create pipeline layout: {err}"))?;
 
-            let shader_info = vk::ShaderModuleCreateInfo::default().code(&spirv);
-            // SAFETY: spirv was emitted and validated by naga.
-            let shader_module = unsafe { device.create_shader_module(&shader_info, None) }
-                .map_err(|err| format!("create shader module: {err}"))?;
-
-            let entry_name = CString::new("main").unwrap();
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader_module)
-                .name(&entry_name);
-            let cp_info = vk::ComputePipelineCreateInfo::default()
-                .stage(stage)
-                .layout(pipeline_layout);
-            // SAFETY: valid compute pipeline info.
-            let pipeline_res = unsafe {
-                device.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None)
-            };
-            // SAFETY: shader module is no longer needed after pipeline creation.
-            unsafe { device.destroy_shader_module(shader_module, None) };
-            let pipeline =
-                pipeline_res.map_err(|(_, err)| format!("create compute pipeline: {err}"))?[0];
+            let pipeline = compute_pipeline(&device, pipeline_layout, SHADER_WGSL)?;
 
             // Upload immutable tone LUT once into a GPU-readable buffer.
             let tone = Tone::new();
@@ -282,6 +288,7 @@ impl Gpu {
                 descriptor_set_layout,
                 pipeline_layout,
                 pipeline,
+                video_pipeline: OnceLock::new(),
                 tone_buffer,
                 tone_memory,
                 tone_size: tone_bytes,
@@ -367,7 +374,65 @@ impl Gpu {
             RawSource::Upload(upload) => RawSource::Upload(upload),
         };
 
-        let set_count = match &raw_source {
+        let (descriptor_pool, descriptor_sets) =
+            self.descriptors(&raw_source, &out_buf, &stats_buf, &params_buf)?;
+
+        let cp_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(self.queue_family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: valid command pool create info.
+        let command_pool = unsafe { self.device.create_command_pool(&cp_info, None) }
+            .map_err(|err| format!("create command pool: {err}"))?;
+
+        let cb_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: valid command buffer allocate info.
+        let command_buffer = unsafe { self.device.allocate_command_buffers(&cb_info) }
+            .map_err(|err| format!("allocate command buffer: {err}"))?[0];
+
+        let fence_info = vk::FenceCreateInfo::default();
+        // SAFETY: valid fence create info.
+        let fence = unsafe { self.device.create_fence(&fence_info, None) }
+            .map_err(|err| format!("create fence: {err}"))?;
+
+        let mode = match &raw_source {
+            RawSource::Dmabuf(_) => "dmabuf",
+            RawSource::Upload(_) => "upload",
+            RawSource::PendingUpload => unreachable!(),
+        };
+        eprintln!(
+            "braun: {}: preview on {} (vulkan {mode})",
+            camera.id, self.device_name
+        );
+
+        Ok(GpuSession {
+            gpu: Arc::clone(self),
+            stride,
+            raw_source,
+            out_buf,
+            stats_buf,
+            params_buf,
+            descriptor_pool,
+            descriptor_sets,
+            command_pool,
+            command_buffer,
+            fence,
+            video: None,
+        })
+    }
+
+    /// A descriptor set for each raw buffer of `raw_source`, with the other
+    /// buffers of a pass.
+    fn descriptors(
+        &self,
+        raw_source: &RawSource,
+        out_buf: &MappedBuffer,
+        stats_buf: &MappedBuffer,
+        params_buf: &MappedBuffer,
+    ) -> Result<(vk::DescriptorPool, Vec<vk::DescriptorSet>), String> {
+        let set_count = match raw_source {
             RawSource::Dmabuf(imported) => imported.len() as u32,
             RawSource::Upload(_) => 1,
             RawSource::PendingUpload => unreachable!(),
@@ -397,7 +462,7 @@ impl Gpu {
             .map_err(|err| format!("allocate descriptor sets: {err}"))?;
 
         for (index, &set) in descriptor_sets.iter().enumerate() {
-            let (raw_buffer, raw_size) = match &raw_source {
+            let (raw_buffer, raw_size) = match raw_source {
                 RawSource::Dmabuf(imported) => (imported[index].buffer, imported[index].size),
                 RawSource::Upload(upload) => (upload.buffer, upload.size),
                 RawSource::PendingUpload => unreachable!(),
@@ -452,50 +517,14 @@ impl Gpu {
             // SAFETY: all referenced buffers and descriptor set are live.
             unsafe { self.device.update_descriptor_sets(&writes, &[]) };
         }
+        Ok((descriptor_pool, descriptor_sets))
+    }
 
-        let cp_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(self.queue_family)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: valid command pool create info.
-        let command_pool = unsafe { self.device.create_command_pool(&cp_info, None) }
-            .map_err(|err| format!("create command pool: {err}"))?;
-
-        let cb_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: valid command buffer allocate info.
-        let command_buffer = unsafe { self.device.allocate_command_buffers(&cb_info) }
-            .map_err(|err| format!("allocate command buffer: {err}"))?[0];
-
-        let fence_info = vk::FenceCreateInfo::default();
-        // SAFETY: valid fence create info.
-        let fence = unsafe { self.device.create_fence(&fence_info, None) }
-            .map_err(|err| format!("create fence: {err}"))?;
-
-        let mode = match &raw_source {
-            RawSource::Dmabuf(_) => "dmabuf",
-            RawSource::Upload(_) => "upload",
-            RawSource::PendingUpload => unreachable!(),
-        };
-        eprintln!(
-            "braun: {}: preview on {} (vulkan {mode})",
-            camera.id, self.device_name
-        );
-
-        Ok(GpuSession {
-            gpu: Arc::clone(self),
-            stride,
-            raw_source,
-            out_buf,
-            stats_buf,
-            params_buf,
-            descriptor_pool,
-            descriptor_sets,
-            command_pool,
-            command_buffer,
-            fence,
-        })
+    /// The pipeline of `video.wgsl`, compiled the first time.
+    fn video_pipeline(&self) -> Result<vk::Pipeline, String> {
+        self.video_pipeline
+            .get_or_init(|| compute_pipeline(&self.device, self.pipeline_layout, VIDEO_WGSL))
+            .clone()
     }
 
     fn try_import_dmabufs(&self, dmabufs: &[Option<(RawFd, usize)>]) -> Result<RawSource, String> {
@@ -648,6 +677,9 @@ impl Drop for Gpu {
             self.device.destroy_buffer(self.tone_buffer, None);
             self.device.free_memory(self.tone_memory, None);
             self.device.destroy_pipeline(self.pipeline, None);
+            if let Some(Ok(pipeline)) = self.video_pipeline.get() {
+                self.device.destroy_pipeline(*pipeline, None);
+            }
             self.device
                 .destroy_pipeline_layout(self.pipeline_layout, None);
             self.device
@@ -656,6 +688,34 @@ impl Drop for Gpu {
             self.instance.destroy_instance(None);
         }
     }
+}
+
+/// Compiles the shader `source` into a compute pipeline.
+fn compute_pipeline(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    source: &str,
+) -> Result<vk::Pipeline, String> {
+    let spirv = compile_shader(source)?;
+    let shader_info = vk::ShaderModuleCreateInfo::default().code(&spirv);
+    // SAFETY: spirv was emitted and validated by naga.
+    let shader_module = unsafe { device.create_shader_module(&shader_info, None) }
+        .map_err(|err| format!("create shader module: {err}"))?;
+
+    let entry_name = CString::new("main").unwrap();
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(shader_module)
+        .name(&entry_name);
+    let cp_info = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    // SAFETY: valid compute pipeline info.
+    let pipeline_res =
+        unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None) };
+    // SAFETY: shader module is no longer needed after pipeline creation.
+    unsafe { device.destroy_shader_module(shader_module, None) };
+    Ok(pipeline_res.map_err(|(_, err)| format!("create compute pipeline: {err}"))?[0])
 }
 
 struct ImportedBuffer {
@@ -847,6 +907,28 @@ pub struct GpuSession {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    video: Option<Video>,
+}
+
+/// What recording needs beside the preview's.
+struct Video {
+    pipeline: vk::Pipeline,
+    width: u32,
+    height: u32,
+    out_buf: MappedBuffer,
+    params_buf: MappedBuffer,
+    descriptor_pool: vk::DescriptorPool,
+    descriptor_sets: Vec<vk::DescriptorSet>,
+}
+
+impl Video {
+    fn destroy(self, device: &ash::Device) {
+        // SAFETY: no work with these is in flight: every submission is
+        // waited for.
+        unsafe { device.destroy_descriptor_pool(self.descriptor_pool, None) };
+        self.out_buf.destroy(device);
+        self.params_buf.destroy(device);
+    }
 }
 
 impl GpuSession {
@@ -960,6 +1042,54 @@ impl GpuSession {
             RawSource::PendingUpload => unreachable!(),
         };
 
+        self.dispatch(
+            self.gpu.pipeline,
+            descriptor_set,
+            (width as u32).div_ceil(WORKGROUP_SIZE),
+            (height as u32).div_ceil(WORKGROUP_SIZE),
+        )?;
+
+        let device = &self.gpu.device;
+        self.out_buf.invalidate(device)?;
+        self.stats_buf.invalidate(device)?;
+
+        // SAFETY: stats_buf is 4-byte aligned (Vulkan allocation) and holds STATS_U32S u32s.
+        let stats_raw =
+            unsafe { std::slice::from_raw_parts(self.stats_buf.ptr.cast::<u32>(), STATS_U32S) };
+        let mut histogram = [0u32; 256];
+        histogram.copy_from_slice(&stats_raw[..256]);
+        let zone_count = ZONES_X * ZONES_Y;
+        let mut zones = Vec::with_capacity(zone_count);
+        let mut counts = Vec::with_capacity(zone_count);
+        for z in 0..zone_count {
+            let base = 256 + z * 4;
+            zones.push([
+                stats_raw[base] as f64 / 65536.0,
+                stats_raw[base + 1] as f64 / 65536.0,
+                stats_raw[base + 2] as f64 / 65536.0,
+            ]);
+            counts.push(stats_raw[base + 3]);
+        }
+        let luminance = stats_raw[256 + zone_count * 4] as f64 / 512.0;
+        let stats_cells = (width.div_ceil(4) * height.div_ceil(4)) as u32;
+        let stats = isp::stats_from_raw(&histogram, zones, counts, luminance, stats_cells);
+
+        // SAFETY: out_buf is mapped for at least out_bytes and GPU writes are visible.
+        let bgra = unsafe { std::slice::from_raw_parts(self.out_buf.ptr, out_bytes) };
+        Ok((bgra, out_width, out_height, stats))
+    }
+}
+
+impl GpuSession {
+    /// Runs `pipeline` over `groups_x` x `groups_y` workgroups and waits for
+    /// it.
+    fn dispatch(
+        &self,
+        pipeline: vk::Pipeline,
+        descriptor_set: vk::DescriptorSet,
+        groups_x: u32,
+        groups_y: u32,
+    ) -> Result<(), String> {
         let device = &self.gpu.device;
         let cb = self.command_buffer;
 
@@ -989,7 +1119,7 @@ impl GpuSession {
                 &[],
             );
 
-            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.gpu.pipeline);
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             device.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
@@ -1000,8 +1130,8 @@ impl GpuSession {
             );
             device.cmd_dispatch(
                 cb,
-                (width as u32).div_ceil(WORKGROUP_SIZE),
-                (height as u32).div_ceil(WORKGROUP_SIZE),
+                groups_x,
+                groups_y,
                 1,
             );
 
@@ -1041,39 +1171,181 @@ impl GpuSession {
                 .wait_for_fences(&[self.fence], true, 2_000_000_000)
                 .map_err(|err| format!("wait fence: {err}"))?;
         }
+        Ok(())
+    }
 
-        self.out_buf.invalidate(device)?;
-        self.stats_buf.invalidate(device)?;
-
-        // SAFETY: stats_buf is 4-byte aligned (Vulkan allocation) and holds STATS_U32S u32s.
-        let stats_raw =
-            unsafe { std::slice::from_raw_parts(self.stats_buf.ptr.cast::<u32>(), STATS_U32S) };
-        let mut histogram = [0u32; 256];
-        histogram.copy_from_slice(&stats_raw[..256]);
-        let zone_count = ZONES_X * ZONES_Y;
-        let mut zones = Vec::with_capacity(zone_count);
-        let mut counts = Vec::with_capacity(zone_count);
-        for z in 0..zone_count {
-            let base = 256 + z * 4;
-            zones.push([
-                stats_raw[base] as f64 / 65536.0,
-                stats_raw[base + 1] as f64 / 65536.0,
-                stats_raw[base + 2] as f64 / 65536.0,
-            ]);
-            counts.push(stats_raw[base + 3]);
+    /// Gets ready to render video of `width` x `height` with `video`.
+    pub fn record(&mut self, width: u32, height: u32) -> Result<(), String> {
+        self.stop_recording();
+        if width == 0 || height == 0 || !width.is_multiple_of(4) || !height.is_multiple_of(2) {
+            return Err(format!("no video of {width}x{height}"));
         }
-        let luminance = stats_raw[256 + zone_count * 4] as f64 / 512.0;
-        let stats_cells = (width.div_ceil(4) * height.div_ceil(4)) as u32;
-        let stats = isp::stats_from_raw(&histogram, zones, counts, luminance, stats_cells);
+        if width > MAX_VIDEO.0 || height > MAX_VIDEO.1 {
+            return Err(format!("no video larger than {}x{}", MAX_VIDEO.0, MAX_VIDEO.1));
+        }
+        let gpu = Arc::clone(&self.gpu);
+        let pipeline = gpu.video_pipeline()?;
+        let out_buf = MappedBuffer::create(
+            &gpu.device,
+            &gpu.memory_properties,
+            nv12_bytes(width, height) as vk::DeviceSize,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            true,
+        )?;
+        let params_buf = match MappedBuffer::create(
+            &gpu.device,
+            &gpu.memory_properties,
+            size_of::<VideoParams>() as vk::DeviceSize,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            true,
+        ) {
+            Ok(buffer) => buffer,
+            Err(error) => {
+                out_buf.destroy(&gpu.device);
+                return Err(error);
+            }
+        };
+        match gpu.descriptors(&self.raw_source, &out_buf, &self.stats_buf, &params_buf) {
+            Ok((descriptor_pool, descriptor_sets)) => {
+                self.video = Some(Video {
+                    pipeline,
+                    width,
+                    height,
+                    out_buf,
+                    params_buf,
+                    descriptor_pool,
+                    descriptor_sets,
+                });
+                Ok(())
+            }
+            Err(error) => {
+                out_buf.destroy(&gpu.device);
+                params_buf.destroy(&gpu.device);
+                Err(error)
+            }
+        }
+    }
 
-        // SAFETY: out_buf is mapped for at least out_bytes and GPU writes are visible.
-        let bgra = unsafe { std::slice::from_raw_parts(self.out_buf.ptr, out_bytes) };
-        Ok((bgra, out_width, out_height, stats))
+    pub fn stop_recording(&mut self) {
+        if let Some(video) = self.video.take() {
+            video.destroy(&self.gpu.device);
+        }
+    }
+
+    /// The frame `preview` just rendered, as video: the middle of what it
+    /// shows, at the size `record` was given.
+    pub fn video(
+        &mut self,
+        frame_index: usize,
+        camera: &Camera,
+        rendering: &Rendering,
+        digital: f32,
+        zoom: f32,
+    ) -> Result<&[u8], String> {
+        let video = self.video.as_ref().ok_or("nothing records")?;
+        let params = video_params(
+            camera,
+            self.stride,
+            (video.width, video.height),
+            rendering,
+            digital,
+            zoom,
+        );
+        // SAFETY: params_buf is mapped and sized to size_of::<VideoParams>().
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const params).cast::<u8>(),
+                video.params_buf.ptr,
+                size_of::<VideoParams>(),
+            );
+        }
+        video.params_buf.flush(&self.gpu.device)?;
+        let set = match &self.raw_source {
+            RawSource::Dmabuf(_) => *video
+                .descriptor_sets
+                .get(frame_index)
+                .ok_or_else(|| format!("frame index {frame_index} out of range"))?,
+            // `preview` left the frame in the upload buffer.
+            _ => video.descriptor_sets[0],
+        };
+        self.dispatch(
+            video.pipeline,
+            set,
+            video.width.div_ceil(VIDEO_WORKGROUP.0),
+            video.height.div_ceil(VIDEO_WORKGROUP.1),
+        )?;
+        video.out_buf.invalidate(&self.gpu.device)?;
+        // SAFETY: out_buf is mapped for an NV12 frame of this size and the
+        // GPU's writes are visible.
+        Ok(unsafe {
+            std::slice::from_raw_parts(video.out_buf.ptr, nv12_bytes(video.width, video.height))
+        })
+    }
+}
+
+/// The middle of what the preview shows of `camera` at `zoom`, at the aspect
+/// ratio of `size`, in cells: left, top, width and height.
+fn window(camera: &Camera, size: (u32, u32), zoom: f32) -> [f32; 4] {
+    let cells = (camera.width as usize / 2, camera.height as usize / 2);
+    let (seen_x, seen_y) = isp::cropped(cells.0, cells.1, zoom);
+    let scale = (seen_x as f32 / size.0 as f32).min(seen_y as f32 / size.1 as f32);
+    let (width, height) = (size.0 as f32 * scale, size.1 as f32 * scale);
+    [
+        (cells.0 as f32 - width) / 2.0,
+        (cells.1 as f32 - height) / 2.0,
+        width,
+        height,
+    ]
+}
+
+fn video_params(
+    camera: &Camera,
+    stride: usize,
+    size: (u32, u32),
+    rendering: &Rendering,
+    digital: f32,
+    zoom: f32,
+) -> VideoParams {
+    let [left, top, width, height] = window(camera, size, zoom);
+    let cell = camera.bayer.cell();
+    let has_shading = !camera.colour.shading.is_empty();
+    let is_mtk = matches!(camera.pipeline, Pipeline::MtkSeninf { .. });
+    let mut shading = [[1.0f32; 4]; SHADING_NODES];
+    if has_shading {
+        for (dst, src) in shading.iter_mut().zip(&rendering.shading) {
+            *dst = [src[0], src[1], src[2], 0.0];
+        }
+    }
+    let m = rendering.ccm;
+    let [r, g, b] = rendering.wb;
+    VideoParams {
+        dims0: [
+            size.0,
+            size.1,
+            stride as u32,
+            (u32::from(is_mtk) << 1) | (u32::from(has_shading) << 2),
+        ],
+        dims1: [camera.width / 2, camera.height / 2, 0, 0],
+        window: [left, top, width / size.0 as f32, height / size.1 as f32],
+        cell_dx: cell.map(|(x, _)| x as u32),
+        cell_dy: cell.map(|(_, y)| y as u32),
+        levels: [
+            camera.black,
+            1.0 / (1023.0 - camera.black),
+            camera.clip,
+            camera.clip - CLIP_RAMP,
+        ],
+        wb_dig: [r, g, b, digital],
+        ccm0: [m[0], m[1], m[2], 0.0],
+        ccm1: [m[3], m[4], m[5], 0.0],
+        ccm2: [m[6], m[7], m[8], 0.0],
+        shading,
     }
 }
 
 impl Drop for GpuSession {
     fn drop(&mut self) {
+        self.stop_recording();
         let device = &self.gpu.device;
         // SAFETY: wait for queue idle before releasing session resources.
         unsafe {
@@ -1110,13 +1382,192 @@ impl Drop for GpuSession {
 
 #[cfg(test)]
 mod tests {
-    use super::compile_shader;
+    use super::{Gpu, compile_shader, window};
+    use crate::camera::{Bayer, Camera, Colour, Facing, Pipeline, Shading, turned};
+    use crate::isp::Rendering;
+
+    /// The size of opal's main camera, 10 bits in the top of 16.
+    fn camera(rotation: u32) -> Camera {
+        Camera {
+            id: "test".into(),
+            model: "test".into(),
+            name: "TEST".into(),
+            entity: String::new(),
+            media: Default::default(),
+            phy: String::new(),
+            pipeline: Pipeline::MtkSeninf {
+                camsv: String::new(),
+                video: String::new(),
+            },
+            facing: Facing::Back,
+            role: None,
+            zoom: None,
+            width: 4080,
+            height: 3072,
+            bayer: Bayer::Grbg,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.0,
+            min_lines: 1,
+            max_lines: 3000,
+            line_step: 1,
+            gain: None,
+            gain_codes: 0..=0,
+            max_gain: 1.0,
+            rotation,
+            mirror: false,
+            lens: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        }
+    }
+
+    /// A scene that changes smoothly, so that a pixel of the preview and
+    /// the pixels of the video there say the same: raw frame, `stride`
+    /// bytes a row.
+    fn scene(camera: &Camera, stride: usize) -> Vec<u8> {
+        let (width, height) = (camera.width as usize, camera.height as usize);
+        let packed = camera.pipeline == Pipeline::QcomCamss;
+        let cell = camera.bayer.cell();
+        let mut raw = vec![0u8; stride * height];
+        for y in 0..height {
+            for x in 0..width {
+                let (u, v) = (x as f32 / width as f32, y as f32 / height as f32);
+                let at = (x % 2, y % 2);
+                let light = if at == cell[0] {
+                    0.05 + 0.4 * u
+                } else if at == cell[3] {
+                    0.05 + 0.4 * v
+                } else {
+                    0.1 + 0.3 * (1.0 - u) * v
+                };
+                let code = (64.0 + light * 959.0) as u16;
+                if packed {
+                    let group = &mut raw[y * stride + x / 4 * 5..][..5];
+                    group[x % 4] = (code >> 2) as u8;
+                    group[4] |= ((code & 3) as u8) << (2 * (x % 4));
+                } else {
+                    raw[y * stride + 2 * x..][..2].copy_from_slice(&(code << 4).to_le_bytes());
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn a_window_is_the_middle_at_the_videos_aspect() {
+        let camera = camera(90);
+        let [left, top, width, height] = window(&camera, (1280, 720), 1.0);
+        assert_eq!((left, width), (0.0, 2040.0));
+        assert!((height - 1147.5).abs() < 0.01 && (top - 194.25).abs() < 0.01);
+        let [left, _, width, height] = window(&camera, (1280, 720), 2.0);
+        assert_eq!((left, width), (510.0, 1020.0));
+        assert!((height - 573.75).abs() < 0.01);
+    }
+
+    /// Renders one frame as a preview and as video and compares them where
+    /// both show the same. Needs a GPU with Vulkan; without one it says so.
+    #[test]
+    fn video_shows_what_the_preview_shows() {
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) => return eprintln!("skipped: {error}"),
+        };
+        for (rotation, zoom, size, bayer) in [
+            (90, 1.0, (1280, 720), Bayer::Grbg),
+            (270, 2.0, (1280, 720), Bayer::Rggb),
+            (90, 1.0, (1920, 1080), Bayer::Bggr),
+            (0, 1.3, (640, 480), Bayer::Gbrg),
+            // Packed as Qualcomm's.
+            (90, 1.0, (1280, 720), Bayer::Rggb),
+        ] {
+            let mut camera = camera(rotation);
+            camera.bayer = bayer;
+            if (rotation, zoom) == (90, 1.0) && matches!(bayer, Bayer::Rggb) {
+                camera.pipeline = Pipeline::QcomCamss;
+            }
+            // The gains of a lens, with colours of their own.
+            camera.colour.shading = vec![Shading {
+                ct: 5000.0,
+                gains: std::array::from_fn(|channel| {
+                    std::array::from_fn(|node| {
+                        let (x, y) = (node % 17, node / 17);
+                        let away = (x as f32 - 8.0).powi(2) / 64.0 + (y as f32 - 6.0).powi(2) / 36.0;
+                        1.0 + away * [0.5, 0.4, 0.6][channel]
+                    })
+                }),
+            }];
+            let stride = camera.width as usize * 2 + 32;
+            let raw = scene(&camera, stride);
+            let mut session = gpu
+                .open_session(&camera, stride, &[], raw.len())
+                .expect("a session");
+            let rendering = Rendering::neutral(&camera.colour);
+            let (preview, preview_width, preview_height, _) = session
+                .preview(0, &raw, &camera, &rendering, 1.5, zoom)
+                .expect("a preview");
+            let preview = preview.to_vec();
+            assert!(session.video(0, &camera, &rendering, 1.5, zoom).is_err());
+            session.record(size.0, size.1).expect("recording");
+            let nv12 = session
+                .video(0, &camera, &rendering, 1.5, zoom)
+                .expect("a video frame");
+            let [left, top, seen, _] = window(&camera, size, zoom);
+            let step = seen / size.0 as f32;
+            let (w, h) = (size.0 as usize, size.1 as usize);
+            let (lying_width, lying_height) = turned(preview_width, preview_height, rotation);
+            let mut worst = 0.0f32;
+            for y in (8..h - 8).step_by(37) {
+                for x in (8..w - 8).step_by(41) {
+                    let luma = nv12[y * w + x] as f32 - 16.0;
+                    let at = w * h + y / 2 * w + x / 2 * 2;
+                    let (cb, cr) = (nv12[at] as f32 - 128.0, nv12[at + 1] as f32 - 128.0);
+                    let video = [
+                        1.164384 * luma + 1.792741 * cr,
+                        1.164384 * luma - 0.213249 * cb - 0.532909 * cr,
+                        1.164384 * luma + 2.112402 * cb,
+                    ];
+                    // The same place on the lying preview, then turned.
+                    let cells = (camera.width as f32 / 2.0, camera.height as f32 / 2.0);
+                    let u = ((left + (x as f32 + 0.5) * step) / cells.0 - 0.5) * zoom + 0.5;
+                    let v = ((top + (y as f32 + 0.5) * step) / cells.1 - 0.5) * zoom + 0.5;
+                    let px = ((u * lying_width as f32) as usize).min(lying_width - 1);
+                    let py = ((v * lying_height as f32) as usize).min(lying_height - 1);
+                    let (ox, oy) =
+                        crate::camera::place(px, py, lying_width, lying_height, rotation, false);
+                    let bgra = &preview[(oy * preview_width + ox) * 4..][..4];
+                    for channel in 0..3 {
+                        worst = worst.max((video[channel] - bgra[2 - channel] as f32).abs());
+                    }
+                }
+            }
+            eprintln!("{rotation} {zoom}x {size:?} {bayer:?}: at most {worst:.1} of 255 apart");
+            assert!(worst < 5.0, "{worst}");
+            session.stop_recording();
+        }
+    }
+
+    #[test]
+    fn a_size_the_shader_cannot_pack_is_refused() {
+        let gpu = match Gpu::new() {
+            Ok(gpu) => gpu,
+            Err(error) => return eprintln!("skipped: {error}"),
+        };
+        let camera = camera(90);
+        let mut session = gpu.open_session(&camera, 8160, &[], 4).expect("a session");
+        for (width, height) in [(0, 0), (1278, 720), (1280, 721), (3840, 2160)] {
+            assert!(session.record(width, height).is_err());
+        }
+    }
 
     #[test]
     fn shader_compiles_to_spirv() {
-        let words = compile_shader().expect("preview.wgsl must compile to SPIR-V");
-        assert!(words.len() > 16);
-        // SPIR-V magic number
-        assert_eq!(words[0], 0x0723_0203);
+        for source in [super::SHADER_WGSL, super::VIDEO_WGSL] {
+            let words = compile_shader(source).expect("a shader must compile to SPIR-V");
+            assert!(words.len() > 16);
+            // SPIR-V magic number
+            assert_eq!(words[0], 0x0723_0203);
+        }
     }
 }

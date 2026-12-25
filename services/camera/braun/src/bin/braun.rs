@@ -1,16 +1,19 @@
-//! braun: the camera service. `braun --cpu` previews without Vulkan.
+//! braun: the camera service. `braun --cpu` previews without Vulkan, and
+//! `braun --no-video` offers no video; `--cpu` implies it.
 
 use std::process::ExitCode;
 
 use braun::{bus, session};
 
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        None => {}
-        Some("--cpu") => session::cpu_only(),
-        Some(other) => {
-            eprintln!("braun: unknown argument {other}; usage: braun [--cpu]");
-            return ExitCode::from(2);
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--cpu" => session::cpu_only(),
+            "--no-video" => session::no_video(),
+            other => {
+                eprintln!("braun: unknown argument {other}; usage: braun [--cpu] [--no-video]");
+                return ExitCode::from(2);
+            }
         }
     }
     let _connection = match bus::serve() {
