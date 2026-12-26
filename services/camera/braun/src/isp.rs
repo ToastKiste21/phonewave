@@ -16,6 +16,12 @@ const TARGET_MEAN: f32 = 0.18;
 /// At most this share of the frame may sit over `HIGHLIGHT`.
 const HIGHLIGHT_SHARE: f32 = 0.04;
 const HIGHLIGHT: f32 = 0.9;
+/// A tapped spot is metered this much, the whole frame the rest: a face
+/// before a window comes out bright, and one dark speck does not blind it.
+const SPOT_SHARE: f32 = 0.85;
+/// The spot's size in white balance zones, as large as what focus looks at:
+/// zones this near count fully, and one zone further not at all.
+const SPOT_RADIUS: f32 = 1.5;
 /// Exposure changes by the square root of what the meter asks, at most
 /// this factor a step, and not at all within the dead band.
 const AE_STEP: f32 = 1.6;
@@ -254,8 +260,9 @@ impl Shader {
 pub struct Stats {
     /// Mean linear luminance, white balanced, after digital gain, 0 to 1.
     pub mean: f32,
-    /// The 96th percentile of each cell's brightest channel, 0 to 1.
-    pub high: f32,
+    /// Each cell's brightest channel, 0 to 1 in 256 steps.
+    histogram: [u32; 256],
+    cells: u32,
     /// Colour sums per zone over unclipped cells, and the cells.
     zones: Vec<[f64; 3]>,
     counts: Vec<u32>,
@@ -756,20 +763,80 @@ pub fn stats_from_raw(
     luminance: f64,
     cells: u32,
 ) -> Stats {
-    let mut seen = 0;
-    let mut high = 1.0;
-    for (bin, count) in histogram.iter().enumerate() {
-        seen += count;
-        if seen as f32 >= cells as f32 * (1.0 - HIGHLIGHT_SHARE) {
-            high = (bin as f32 + 1.0) / 256.0;
-            break;
-        }
-    }
     Stats {
         mean: (luminance / cells.max(1) as f64) as f32,
-        high,
+        histogram: *histogram,
+        cells,
         zones,
         counts,
+    }
+}
+
+impl Stats {
+    /// What the brightest channel of all but `share` of the cells stays
+    /// under, 0 to 1.
+    fn high(&self, share: f32) -> f32 {
+        let mut seen = 0;
+        for (bin, count) in self.histogram.iter().enumerate() {
+            seen += count;
+            if seen as f32 >= self.cells as f32 * (1.0 - share) {
+                return (bin as f32 + 1.0) / 256.0;
+            }
+        }
+        1.0
+    }
+
+    /// Mean linear luminance around (`u`, `v`), 0 to 1 across and down the
+    /// frame as the sensor lies, rendered with the white balance `wb` and
+    /// `digital` gain. Zones hold no clipped cells: those missing count as
+    /// light.
+    fn around(&self, (u, v): (f32, f32), wb: [f32; 3], digital: f32) -> f32 {
+        let whole = self.cells as f32 / (ZONES_X * ZONES_Y) as f32;
+        let (mut sum, mut weights) = (0.0, 0.0);
+        for (index, (zone, &count)) in self.zones.iter().zip(&self.counts).enumerate() {
+            let across = (index % ZONES_X) as f32 + 0.5 - u * ZONES_X as f32;
+            let down = (index / ZONES_X) as f32 + 0.5 - v * ZONES_Y as f32;
+            let weight = (SPOT_RADIUS + 1.0 - across.hypot(down)).clamp(0.0, 1.0);
+            if weight == 0.0 {
+                continue;
+            }
+            let held = (count as f32 / whole.max(1.0)).min(1.0);
+            let light = if count == 0 {
+                0.0
+            } else {
+                let [r, g, b] = [0, 1, 2].map(|c| (zone[c] / count as f64) as f32 * wb[c]);
+                lift(0.2126 * r + 0.7152 * g + 0.0722 * b, digital)
+            };
+            sum += weight * (light * held + 1.0 - held);
+            weights += weight;
+        }
+        if weights > 0.0 {
+            sum / weights
+        } else {
+            self.mean
+        }
+    }
+}
+
+/// What the user wants of auto exposure.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Metering {
+    /// The point of the preview to meter around, 0 to 1 across and down;
+    /// the whole frame without one.
+    pub spot: Option<(f32, f32)>,
+    /// Stops brighter than metered, or darker.
+    pub stops: f32,
+}
+
+/// Where point (`x`, `y`) of the upright preview is on the frame as the
+/// sensor lies, both 0 to 1 across and down: `camera::place` backwards.
+fn lying((x, y): (f32, f32), camera: &Camera) -> (f32, f32) {
+    let x = if camera.mirror { 1.0 - x } else { x };
+    match camera.rotation {
+        90 => (y, 1.0 - x),
+        180 => (1.0 - x, 1.0 - y),
+        270 => (1.0 - y, x),
+        _ => (x, y),
     }
 }
 
@@ -813,11 +880,32 @@ fn clipped_light(mut rgb: [f32; 3], clipped: [bool; 3], clipping: f32) -> [f32; 
     rgb.map(|value| value + (TONE_RANGE - value) * white)
 }
 
-/// The exposure the meter asks for after `stats` were taken at `current`.
-pub fn meter(stats: &Stats, current: Exposure, camera: &Camera) -> Option<Exposure> {
-    let by_mean = TARGET_MEAN / stats.mean.max(1e-4);
-    let by_highlights = HIGHLIGHT / stats.high.max(1e-4);
-    let wanted = by_mean.min(by_highlights);
+/// The exposure the meter asks for after `stats` were taken at `current`
+/// and rendered with the white balance `wb`.
+pub fn meter(
+    stats: &Stats,
+    current: Exposure,
+    camera: &Camera,
+    wb: [f32; 3],
+    metering: &Metering,
+) -> Option<Exposure> {
+    let brighter = metering.stops.exp2();
+    let wanted = match metering.spot {
+        // What was tapped is to be seen, whatever clips beside it.
+        Some(spot) => {
+            let spot = stats.around(lying(spot, camera), wb, current.digital);
+            let mean = spot * SPOT_SHARE + stats.mean * (1.0 - SPOT_SHARE);
+            TARGET_MEAN * brighter / mean.max(1e-4)
+        }
+        // Brighter lets more of the frame clip, not the same share clip
+        // further: past clipping there is nothing to measure.
+        None => {
+            let share = HIGHLIGHT_SHARE * brighter.max(1.0).powi(2);
+            let by_mean = TARGET_MEAN * brighter / stats.mean.max(1e-4);
+            let by_highlights = HIGHLIGHT * brighter.min(1.0) / stats.high(share).max(1e-4);
+            by_mean.min(by_highlights)
+        }
+    };
     if wanted < AE_DEAD_BAND && wanted > 1.0 / AE_DEAD_BAND {
         return None;
     }
@@ -945,9 +1033,9 @@ pub fn ccm_at(colour: &Colour, ct: f32) -> [f32; 9] {
 #[cfg(test)]
 mod tests {
     use super::{
-        Exposure, FLICKER, TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve,
+        Exposure, FLICKER, Metering, Rendering, TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve,
     };
-    use crate::camera::tests::camera;
+    use crate::camera::{Bayer, place, tests::camera, turned};
 
     #[test]
     fn curve_goes_through_its_points() {
@@ -1072,5 +1160,107 @@ mod tests {
         let exposure = Exposure::of(25_000.0, &camera);
         assert!((exposure.lines as f32 * camera.line_us - 20_000.0).abs() < 11.0);
         assert!((exposure.digital - 1.25).abs() < 0.01);
+    }
+
+    /// Runs auto exposure on a frame whose light at (`x`, `y`) of the lying
+    /// frame, 0 to 1, is `light` codes a microsecond x gain, until it rests.
+    fn exposed(
+        camera: &crate::camera::Camera,
+        metering: Metering,
+        light: impl Fn(f32, f32) -> f32,
+    ) -> Exposure {
+        let (width, height) = (camera.width as usize, camera.height as usize);
+        let rendering = Rendering {
+            wb: [1.0; 3],
+            ..Rendering::neutral(&camera.colour)
+        };
+        let tone = Tone::new();
+        let mut exposure = Exposure::of(20_000.0, camera);
+        for _ in 0..40 {
+            let mut raw = Vec::with_capacity(width * height * 2);
+            for y in 0..height {
+                for x in 0..width {
+                    let light = light(x as f32 / width as f32, y as f32 / height as f32);
+                    let code = 64.0 + light * exposure.on_sensor(camera);
+                    raw.extend_from_slice(&((code.min(1023.0) as u16) << 4).to_le_bytes());
+                }
+            }
+            let digital = exposure.digital;
+            let (_, stats) =
+                super::preview(&raw, width * 2, camera, &rendering, digital, 1.0, &tone);
+            match super::meter(&stats, exposure, camera, rendering.wb, &metering) {
+                Some(next) => exposure = next,
+                None => return exposure,
+            }
+        }
+        panic!("the exposure does not come to rest: {exposure:?}");
+    }
+
+    /// A room with a bright window over its upper half.
+    fn window(_: f32, y: f32) -> f32 {
+        if y < 0.5 { 0.05 } else { 0.0012 }
+    }
+
+    #[test]
+    fn a_tap_brings_out_what_was_tapped() {
+        let mut camera = camera(320, 240);
+        camera.rotation = 0;
+        let total = |spot, stops| {
+            exposed(&camera, Metering { spot, stops }, window).total(&camera)
+        };
+        let whole = total(None, 0.0);
+        let dark = total(Some((0.5, 0.8)), 0.0);
+        let bright = total(Some((0.5, 0.2)), 0.0);
+        assert!(dark > 2.0 * whole && bright < whole, "{whole} {dark} {bright}");
+        // And correction goes on top.
+        let brighter = total(Some((0.5, 0.2)), 1.0) / bright;
+        assert!((brighter - 2.0).abs() < 0.25, "{brighter}");
+    }
+
+    #[test]
+    fn a_correction_is_worth_its_stops() {
+        let mut camera = camera(320, 240);
+        // An even wall, and one with lamps, which hold the exposure back.
+        let wall = |x: f32, _: f32| 0.002 + 0.001 * x;
+        let lamps = |x: f32, _: f32| if x < 0.1 { 0.05 } else { 0.0005 + 0.002 * x };
+        for rotation in [0, 90] {
+            camera.rotation = rotation;
+            let total = |stops, scene: &dyn Fn(f32, f32) -> f32| {
+                exposed(&camera, Metering { spot: None, stops }, scene).total(&camera)
+            };
+            for stops in [-2.0f32, -1.0, 1.0, 1.5] {
+                let factor = total(stops, &wall) / total(0.0, &wall);
+                assert!((factor / stops.exp2() - 1.0).abs() < 0.2, "{stops}: {factor}");
+            }
+            let mut last = 0.0;
+            for stops in [-2.0, -1.0, 0.0, 1.0, 2.0] {
+                let now = total(stops, &lamps);
+                assert!(now > last * 1.3, "{stops}: {last} {now}");
+                last = now;
+            }
+        }
+    }
+
+    /// A tap on the preview meters that place on the sensor, however it is
+    /// built in.
+    #[test]
+    fn a_spot_lies_where_the_preview_shows_it() {
+        let mut camera = camera(320, 240);
+        camera.bayer = Bayer::Rggb;
+        for rotation in [0, 90, 180, 270] {
+            for mirror in [false, true] {
+                (camera.rotation, camera.mirror) = (rotation, mirror);
+                let (wide, high) = turned(320, 240, rotation);
+                for (x, y) in [(40, 30), (300, 100), (150, 220)] {
+                    let (ox, oy) = place(x, y, 320, 240, rotation, mirror);
+                    let (u, v) = super::lying(
+                        (ox as f32 / wide as f32, oy as f32 / high as f32),
+                        &camera,
+                    );
+                    assert!((u * 320.0 - x as f32).abs() <= 1.01, "{rotation} {mirror}");
+                    assert!((v * 240.0 - y as f32).abs() <= 1.01, "{rotation} {mirror}");
+                }
+            }
+        }
     }
 }

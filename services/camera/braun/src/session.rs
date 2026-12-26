@@ -15,7 +15,7 @@ use crate::camera::{self, Camera};
 use crate::device::Device;
 use crate::focus::{Focus, View};
 use crate::gpu::{Gpu, GpuSession};
-use crate::isp::{self, Exposure, Rendering, Tone};
+use crate::isp::{self, Exposure, Metering, Rendering, Tone};
 use crate::photo::{self, Group};
 use crate::proto::{self, Reply, Request, Shared};
 
@@ -162,6 +162,58 @@ struct Session {
     zoom: f32,
 }
 
+/// What auto exposure is told, and how long the tapped spot counts: as long
+/// as the focus stays there.
+#[derive(Default)]
+struct Aim {
+    metering: Metering,
+    /// Watches the picture for a camera without a lens to focus.
+    watch: Option<Focus>,
+}
+
+impl Aim {
+    /// (`x`, `y`) of the preview was tapped.
+    fn tap(&mut self, x: f32, y: f32, focus: Option<&mut Focus>) {
+        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+            return;
+        }
+        self.metering.spot = Some((x, y));
+        let focus = match focus {
+            Some(focus) => focus,
+            None => self.watch.insert(Focus::new(0..=0, 0)),
+        };
+        focus.aim(x, y);
+    }
+
+    /// Exposes this many stops more than metered.
+    fn correct(&mut self, stops: f32) {
+        if stops.is_finite() {
+            let most = proto::EXPOSURE_MOST;
+            self.metering.stops = stops.clamp(-most, most);
+        }
+    }
+
+    /// Hands `focus` the next frame; returns where the lens has to go. When
+    /// it follows the picture elsewhere, the spot is no more.
+    fn frame(
+        &mut self,
+        focus: Option<&mut Focus>,
+        view: &View,
+        exposing: bool,
+        recording: bool,
+    ) -> Option<u32> {
+        let lens = focus.is_some();
+        let focus = focus.or(self.watch.as_mut())?;
+        let resting = !focus.searching();
+        let at = focus.frame(view, exposing, recording);
+        if resting && focus.searching() {
+            self.metering.spot = None;
+            self.watch = None;
+        }
+        at.filter(|_| lens)
+    }
+}
+
 /// A video being recorded: the frames' slots, and which the client has.
 struct Recording {
     shared: Shared,
@@ -306,6 +358,7 @@ impl Session {
             device.focus(lens.start).map_err(failed)?;
         }
         let mut waiting = Waiting::new(self.socket.clone());
+        let mut aim = Aim::default();
 
         let slot_bytes = isp::largest_preview(&camera);
         let mut shared = Shared::create(SLOTS * slot_bytes).map_err(failed)?;
@@ -344,12 +397,9 @@ impl Session {
                     Request::Open(_) => {}
                     Request::Close => return Ok(Stop::Close),
                     Request::Zoom(zoom) => self.zoom = zoom,
-                    Request::Exposure(_) | Request::Light(_) => {}
-                    Request::Focus(x, y) => {
-                        if let Some(focus) = &mut focus {
-                            device.focus(focus.aim(x, y)).map_err(failed)?;
-                        }
-                    }
+                    Request::Exposure(stops) => aim.correct(stops),
+                    Request::Light(_) => {}
+                    Request::Focus(x, y) => aim.tap(x, y, focus.as_mut()),
                     Request::Release(slot) => {
                         if let Some(held) = held.get_mut(slot as usize) {
                             *held = false;
@@ -466,7 +516,8 @@ impl Session {
             let measuring = focus.as_ref().is_some_and(Focus::measuring);
             if since_exposure >= AE_EVERY
                 && !measuring
-                && let Some(next) = isp::meter(&stats, exposure, &camera)
+                && let Some(next) =
+                    isp::meter(&stats, exposure, &camera, rendering.wb, &aim.metering)
             {
                 exposure = next;
                 device
@@ -480,11 +531,10 @@ impl Session {
                 width: pw,
                 height: ph,
             };
-            if let Some(focus) = &mut focus
-                && let Some(at) = focus.frame(&view, since_exposure == 0, recording.is_some())
-            {
+            let exposing = since_exposure == 0;
+            if let Some(at) = aim.frame(focus.as_mut(), &view, exposing, recording.is_some()) {
                 device.focus(at).map_err(failed)?;
-                if *LOG_FOCUS && let Some(found) = focus.found() {
+                if *LOG_FOCUS && let Some(found) = focus.as_ref().and_then(Focus::found) {
                     eprintln!("braun: {}: focus {found}", camera.id);
                 }
             }
@@ -674,4 +724,56 @@ fn keep_raw(
         rendering.ccm.map(|value| value.to_string()).join(" "),
     );
     notes.write_all(text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Aim, Focus, View};
+
+    const SIDE: usize = 160;
+
+    /// Runs `aim` on `frames` frames of stripes `wide` pixels wide.
+    fn watch(aim: &mut Aim, focus: &mut Option<Focus>, wide: usize, frames: usize) {
+        let bgra: Vec<u8> = (0..SIDE * SIDE)
+            .flat_map(|at| [if at % SIDE / wide % 2 == 0 { 60 } else { 120 }; 4])
+            .collect();
+        for _ in 0..frames {
+            let view = View {
+                bgra: &bgra,
+                width: SIDE,
+                height: SIDE,
+            };
+            aim.frame(focus.as_mut(), &view, false, false);
+        }
+    }
+
+    #[test]
+    fn the_tapped_spot_is_metered_until_the_picture_is_another() {
+        for lens in [false, true] {
+            let mut focus = lens.then(|| Focus::new(400..=700, 500));
+            let mut aim = Aim::default();
+            watch(&mut aim, &mut focus, 12, 100);
+            aim.correct(1.0);
+            aim.tap(0.2, 0.7, focus.as_mut());
+            watch(&mut aim, &mut focus, 12, 300);
+            assert_eq!(aim.metering.spot, Some((0.2, 0.7)));
+            watch(&mut aim, &mut focus, 50, 60);
+            assert_eq!(aim.metering.spot, None);
+            // The correction is the user's.
+            assert_eq!(aim.metering.stops, 1.0);
+            assert!(aim.watch.is_none());
+        }
+    }
+
+    #[test]
+    fn a_client_cannot_ask_for_nonsense() {
+        let mut aim = Aim::default();
+        aim.correct(9.0);
+        assert_eq!(aim.metering.stops, 2.0);
+        aim.correct(f32::NAN);
+        assert_eq!(aim.metering.stops, 2.0);
+        aim.tap(f32::NAN, 0.5, None);
+        aim.tap(0.5, 1.5, None);
+        assert_eq!(aim.metering.spot, None);
+    }
 }

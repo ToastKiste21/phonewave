@@ -83,6 +83,8 @@ struct Search {
 #[derive(Debug, Clone)]
 struct Watch {
     frames: usize,
+    /// Frames the exposure took to come to rest before.
+    unrest: usize,
     score: f32,
     pattern: Pattern,
     last: Option<Pattern>,
@@ -130,11 +132,13 @@ impl Focus {
     }
 
     /// Focuses on this point of the preview, until it shows something else.
-    /// Returns where the lens goes.
-    pub fn aim(&mut self, x: f32, y: f32) -> u32 {
+    /// Its light is metered too, so the search waits for the exposure to
+    /// rest: otherwise that would change afterwards and look like another
+    /// picture.
+    pub fn aim(&mut self, x: f32, y: f32) {
         self.point = (x, y);
         self.pause = PAUSE;
-        self.whole()
+        self.phase = Phase::Rest(0, 0);
     }
 
     /// The picture is not in focus yet: a photo should wait.
@@ -328,6 +332,7 @@ impl Focus {
         };
         self.phase = Phase::Watch(Box::new(Watch {
             frames: 0,
+            unrest: 0,
             score: 0.0,
             pattern: [0.0; ACROSS * DOWN],
             last: None,
@@ -349,6 +354,14 @@ impl Focus {
             return None;
         };
         watch.frames += 1;
+        // The picture to compare with is one at rest.
+        if exposing && watch.frames <= WAIT_FAR + REFERENCE && watch.unrest < REST_AT_MOST {
+            watch.unrest += watch.frames;
+            watch.frames = 0;
+            watch.score = 0.0;
+            watch.pattern = [0.0; ACROSS * DOWN];
+            return None;
+        }
         if watch.frames <= WAIT_FAR {
             return None;
         }
@@ -506,6 +519,7 @@ mod tests {
     struct Room {
         sharp: f32,
         contrast: f32,
+        light: i32,
         noise: i32,
         shift: usize,
         lens: u32,
@@ -519,6 +533,7 @@ mod tests {
             Self {
                 sharp,
                 contrast: 60.0,
+                light: 90,
                 noise: 3,
                 shift: 0,
                 lens: 494,
@@ -546,7 +561,7 @@ mod tests {
                     } else {
                         0
                     };
-                    let light = 90 + stripe as i32 + noise + wide;
+                    let light = self.light + stripe as i32 + noise + wide;
                     bgra[(y * W + x) * 4 + 1] = light.clamp(0, 255) as u8;
                 }
             }
@@ -667,8 +682,40 @@ mod tests {
         let (mut room, mut focus) = (Room::new(520.0), Focus::new(FROM..=TO, 494));
         room.run(&mut focus, 100, false);
         room.sharp = 730.0;
-        room.lens = focus.aim(0.1, 0.9);
+        focus.aim(0.1, 0.9);
         room.run(&mut focus, 100, false);
+        assert!(near(&room), "{}", room.lens);
+    }
+
+    /// The tapped spot is metered: the exposure moves before the search and,
+    /// held during it, may move on after it. That is no other picture.
+    #[test]
+    fn the_exposure_a_tap_asks_for_does_not_undo_it() {
+        let (mut room, mut focus) = (Room::new(520.0), Focus::new(FROM..=TO, 494));
+        room.run(&mut focus, 100, false);
+        focus.aim(0.3, 0.6);
+        assert!(focus.searching() && !focus.measuring());
+        let mut searches = 0;
+        for n in 0..300 {
+            // Every third frame, until frame 60, unless frames are compared.
+            let exposing = n % 3 == 0 && n < 60 && !focus.measuring();
+            if exposing {
+                room.contrast += 2.0;
+                room.light += 3;
+            }
+            let before = focus.measuring();
+            let bgra = room.picture();
+            let view = View {
+                bgra: &bgra,
+                width: W,
+                height: H,
+            };
+            if let Some(at) = focus.frame(&view, exposing, false) {
+                room.lens = at;
+            }
+            searches += usize::from(!before && focus.measuring());
+        }
+        assert_eq!((searches, focus.point), (1, (0.3, 0.6)));
         assert!(near(&room), "{}", room.lens);
     }
 

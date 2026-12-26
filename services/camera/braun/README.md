@@ -91,7 +91,11 @@ with the look, and the tone. The same pass gathers the statistics:
   comes last, then digital gain, up to 8x. So a hand or a child in a room
   blurs less, and times that are multiples of 10 ms show no bands under lamps
   on 50 Hz mains. Digital gain lifts shadows and mid tones and leaves the
-  sensor's clipping where it is.
+  sensor's clipping where it is. A tapped point is metered at 85%, over about
+  three zones of the white balance grid, whatever clips elsewhere, until focus
+  goes back to the middle; a camera without a lens watches the picture for
+  that in the same way. `Exposure` moves the target by its stops, and lets
+  more of the frame clip.
 - **White balance:** a 16x12 grid of zones of unclipped colour sums. Only
   zones within 0.06 of the calibration's locus count, and their grey is
   projected onto the locus. That gives the light's colour temperature. A
@@ -106,7 +110,7 @@ with the look, and the tone. The same pass gathers the statistics:
   source); a saturated colour that clips keeps its colour.
 - **Focus:** a contrast sweep where the camera has a lens. Coarse over the
   travel, then fine around the best position. It runs when the camera opens,
-  once the exposure has come to rest, and on every focus request. Then the
+  and on every focus request, once the exposure has come to rest. Then the
   preview is watched: when it shows something else or has gone soft, the lens
   climbs from where it stands to the sharpest position nearby, and a focus
   request's point gives way to the middle. The exposure is held meanwhile, and
