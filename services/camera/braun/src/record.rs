@@ -15,7 +15,7 @@
 //! can be played, but for the last two seconds, even when ffmpeg dies; if only the
 //! app goes, ffmpeg sees the end of the pipe and closes the file by itself.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -97,7 +97,18 @@ pub struct Recorder {
     dropped: u64,
     path: PathBuf,
     thread: JoinHandle<Result<Summary, String>>,
-    microphone: Option<Child>,
+    microphone: Option<Microphone>,
+}
+
+/// The program that records. It ends with this, however a recording ends:
+/// then its thread ends too, and lets go of the writer.
+struct Microphone(Child);
+
+impl Drop for Microphone {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// A recording that has stopped and is being written.
@@ -115,14 +126,18 @@ impl Recorder {
             io::Error::new(error.kind(), format!("ffmpeg does not start: {error}"))
         })?;
         let pipe = encoder.stdin.take().expect("ffmpeg's pipe");
+        let errors = encoder.stderr.take().expect("ffmpeg's errors");
+        let errors = std::thread::Builder::new()
+            .name("ffmpeg's errors".into())
+            .spawn(move || last_line(errors))?;
         let (sender, messages) = channel();
         let (spares, spare) = channel();
         let mut microphone = if options.sound {
-            microphone().spawn().ok()
+            microphone().spawn().ok().map(Microphone)
         } else {
             None
         };
-        if let Some(output) = microphone.as_mut().and_then(|child| child.stdout.take()) {
+        if let Some(output) = microphone.as_mut().and_then(|child| child.0.stdout.take()) {
             let sender = sender.clone();
             std::thread::Builder::new()
                 .name("microphone".into())
@@ -146,7 +161,11 @@ impl Recorder {
         let shared = (waiting.clone(), ready.clone());
         let thread = std::thread::Builder::new()
             .name("video".into())
-            .spawn(move || write(writer, encoder, &messages, &spares, &shared.0, &shared.1))?;
+            .spawn(move || {
+                write(
+                    writer, encoder, errors, &messages, &spares, &shared.0, &shared.1,
+                )
+            })?;
         Ok(Self {
             sender,
             spare,
@@ -194,10 +213,7 @@ impl Recorder {
 
     /// Stops; `Finishing::wait` writes the rest.
     pub fn stop(mut self) -> Finishing {
-        if let Some(mut microphone) = self.microphone.take() {
-            let _ = microphone.kill();
-            let _ = microphone.wait();
-        }
+        drop(self.microphone.take());
         let _ = self.sender.send(Message::Stop);
         Finishing {
             dropped: self.dropped,
@@ -451,10 +467,25 @@ impl Sound {
     }
 }
 
-/// Writes messages to the encoder until `Stop`, then waits for it.
+/// The last line of what a program says that is not empty. Reads on until it
+/// ends: a program whose pipe is full would wait for ever.
+fn last_line(said: impl Read) -> Option<String> {
+    let mut last = None;
+    for line in BufReader::new(said).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        if !line.trim().is_empty() {
+            last = Some(line.trim().to_string());
+        }
+    }
+    last
+}
+
+/// Writes messages to the encoder until `Stop`, then waits for it. `errors`
+/// gives the last one it told of.
 fn write<W: Write>(
     mut writer: Writer<W>,
     mut encoder: Child,
+    errors: JoinHandle<Option<String>>,
     messages: &Receiver<Message>,
     spares: &Sender<Vec<u8>>,
     waiting: &AtomicUsize,
@@ -483,21 +514,15 @@ fn write<W: Write>(
     };
     // Closing the pipe ends the video.
     drop(writer);
-    let mut said = String::new();
-    if let Some(mut errors) = encoder.stderr.take() {
-        let _ = errors.read_to_string(&mut said);
-    }
+    let last = errors.join().ok().flatten();
     let status = encoder.wait().map_err(|error| error.to_string())?;
     match result {
         Ok(()) if status.success() => Ok(summary),
-        result => {
-            let last = said.lines().rfind(|line| !line.trim().is_empty());
-            Err(match (last, result) {
-                (Some(line), _) => format!("ffmpeg: {}", line.trim()),
-                (None, Err(error)) => format!("ffmpeg: {error}"),
-                (None, Ok(())) => format!("ffmpeg: {status}"),
-            })
-        }
+        result => Err(match (last, result) {
+            (Some(line), _) => format!("ffmpeg: {line}"),
+            (None, Err(error)) => format!("ffmpeg: {error}"),
+            (None, Ok(())) => format!("ffmpeg: {status}"),
+        }),
     }
 }
 
@@ -553,7 +578,8 @@ impl<W: Write> Matroska<W> {
             .write_all(&element(&[0x1a, 0x45, 0xdf, 0xa3], &head))?;
         // A segment that goes on for as long as it does.
         self.out.write_all(&[0x18, 0x53, 0x80, 0x67])?;
-        self.out.write_all(&[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])?;
+        self.out
+            .write_all(&[0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])?;
         self.out.write_all(&element(
             &[0x15, 0x49, 0xa9, 0x66],
             &number(&[0x2a, 0xd7, 0xb1], TICK * 1000),
@@ -637,6 +663,8 @@ pub fn rotation(mounted: u32, up: &str, front: bool) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     const START: u64 = 5_000_000;
@@ -679,8 +707,7 @@ mod tests {
         for block in 0..400u64 {
             // From block 100 on, half a second is missing.
             let gap = if block >= 100 { 500_000 } else { 0 };
-            let (silence, skip) =
-                sound.arrived(START + (block + 1) * 20_000 + gap, N, Some(START));
+            let (silence, skip) = sound.arrived(START + (block + 1) * 20_000 + gap, N, Some(START));
             sound.written += (silence + N - skip) as u64;
             silences += silence;
             assert_eq!(skip, 0);
@@ -699,6 +726,65 @@ mod tests {
         // It speaks late: what the silence took is left out.
         let (silence, skip) = sound.arrived(START + 460_000, N, Some(START));
         assert_eq!((silence, skip), (0, RATE as usize / 100));
+    }
+
+    /// An app drops its recording without stopping it.
+    #[test]
+    fn the_microphone_ends_with_the_recording() {
+        let mut child = Command::new("cat")
+            .arg("/dev/zero")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = child.stdout.take().unwrap();
+        let microphone = Microphone(child);
+        let (sender, messages) = channel();
+        let listens = std::thread::spawn(move || listen(output, &sender));
+        assert!(matches!(messages.recv(), Ok(Message::Sound(..))));
+        drop(microphone);
+        // Nothing holds the channel any more: the writer would end.
+        while messages.recv_timeout(Duration::from_secs(10)).is_ok() {}
+        listens.join().unwrap();
+        assert!(messages.try_recv().is_err());
+    }
+
+    /// More errors than the pipe holds, before anything is read.
+    #[test]
+    fn an_encoder_that_says_a_lot_does_not_hang() {
+        let mut encoder = Command::new("sh")
+            .arg("-c")
+            .arg("yes error | head -c 300000 >&2; echo the last >&2; cat > /dev/null; exit 1")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = encoder.stdin.take().unwrap();
+        let said = encoder.stderr.take().unwrap();
+        let errors = std::thread::spawn(move || last_line(said));
+        let writer = Writer {
+            matroska: Matroska::new(pipe, 640, 480, false),
+            sound: Sound::default(),
+            from: 0,
+            start: None,
+            last: 0,
+            frames: 0,
+        };
+        let (sender, messages) = channel();
+        let (spares, _spare) = channel();
+        for n in 0..4 {
+            let frame = vec![0; 640 * 480 * 3 / 2];
+            sender.send(Message::Frame(n * STEP, frame)).unwrap();
+        }
+        sender.send(Message::Stop).unwrap();
+        let (done, result) = channel();
+        std::thread::spawn(move || {
+            let (waiting, ready) = (AtomicUsize::new(4), AtomicBool::new(false));
+            let _ = done.send(write(
+                writer, encoder, errors, &messages, &spares, &waiting, &ready,
+            ));
+        });
+        let result = result.recv_timeout(Duration::from_secs(20));
+        assert_eq!(result.unwrap(), Err("ffmpeg: the last".into()));
     }
 
     #[test]
