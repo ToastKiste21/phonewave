@@ -164,6 +164,7 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
 }
 
 /// Why streaming stopped.
+#[derive(Clone, Debug, PartialEq)]
 enum Stop {
     Open(String),
     Close,
@@ -338,26 +339,65 @@ impl Session {
                         tell(&self.socket, &Reply::Failed(0, error));
                     }
                 },
-                Request::Zoom(zoom) => self.zoom = zoom,
-                Request::Shoot(shot, _) => tell(
-                    &self.socket,
-                    &Reply::Failed(shot, "no camera is open".into()),
-                ),
-                Request::Record(Some(_)) => {
-                    tell(
-                        &self.socket,
-                        &Reply::RecordFailed("no camera is open".into()),
-                    );
-                }
-                Request::Close
-                | Request::Focus(..)
-                | Request::Exposure(_)
-                | Request::Light(_)
-                | Request::Release(_)
-                | Request::Record(None)
-                | Request::ReleaseVideo(_) => {}
+                other => self.closed(other),
             }
         }
+    }
+
+    /// Answers a `request` made while no camera is open.
+    fn closed(&mut self, request: Request) {
+        match request {
+            Request::Zoom(zoom) => self.zoom = zoom,
+            Request::Shoot(shot, _) => tell(
+                &self.socket,
+                &Reply::Failed(shot, "no camera is open".into()),
+            ),
+            Request::Record(Some(_)) => tell(
+                &self.socket,
+                &Reply::RecordFailed("no camera is open".into()),
+            ),
+            Request::Open(_)
+            | Request::Close
+            | Request::Focus(..)
+            | Request::Exposure(_)
+            | Request::Light(_)
+            | Request::Release(_)
+            | Request::Record(None)
+            | Request::ReleaseVideo(_) => {}
+        }
+    }
+
+    /// Hears a client that closed the camera while its last photos are
+    /// taken: the camera it opens next follows them. It counts as asked for
+    /// now, not once they are done: another app may take the camera until
+    /// then. A client that left still gets its photos.
+    fn reopened(&mut self, stop: &mut Stop) {
+        while *stop == Stop::Close {
+            match self.next(false) {
+                Ok(Some((Request::Open(next), _))) => *stop = Stop::Open(next),
+                Ok(Some((request, _))) => self.closed(request),
+                Ok(None) | Err(()) => return,
+            }
+        }
+    }
+
+    /// Whether streaming ends here, and why: another session took the
+    /// camera, or the client is `leaving` and no photo is `waiting` any more.
+    fn ends(&self, leaving: &mut Option<(Stop, Instant)>, waiting: bool) -> Option<Stop> {
+        if WANTED.load(Ordering::SeqCst) != self.id {
+            // Not even for the camera the client asked for next: the other
+            // session asked later. Who closed the camera does not miss it.
+            if !matches!(leaving, Some((Stop::Close, _))) {
+                tell(
+                    &self.socket,
+                    &Reply::Failed(0, "another app took the camera".into()),
+                );
+            }
+            return Some(Stop::Close);
+        }
+        leaving
+            .take_if(|(_, until)| !waiting || Instant::now() > *until)
+            .map(|(stop, _)| stop)
     }
 
     /// Streams camera `id` until the client asks for another, closes it or
@@ -432,19 +472,8 @@ impl Session {
             BRACKET.iter().map(|group| group.1).sum(),
         );
         loop {
-            let taken = WANTED.load(Ordering::SeqCst) != self.id;
-            if let Some((stop, until)) = leaving.take() {
-                if waiting.shots.is_empty() || taken || Instant::now() > until {
-                    return Ok(stop);
-                }
-                leaving = Some((stop, until));
-            }
-            if taken {
-                tell(
-                    &self.socket,
-                    &Reply::Failed(0, "another app took the camera".into()),
-                );
-                return Ok(Stop::Close);
+            if let Some(stop) = self.ends(&mut leaving, !waiting.shots.is_empty()) {
+                return Ok(stop);
             }
             while leaving.is_none() {
                 let (request, fds) = match self.next(false) {
@@ -500,6 +529,9 @@ impl Session {
                     ),
                     Request::Shoot(shot, size) => waiting.shots.push_back((shot, size, fds)),
                 }
+            }
+            if let Some((stop, _)) = &mut leaving {
+                self.reopened(stop);
             }
             if leaving.is_some() && waiting.shots.is_empty() {
                 continue;
@@ -819,10 +851,15 @@ fn keep_raw(
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::{AsFd, OwnedFd};
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
-    use super::{Aim, Darkroom, Focus, SHOT_WAITS, View, Waiting, proto};
-    use crate::proto::Reply;
+    use super::{
+        Aim, Darkroom, Focus, LAST_PHOTOS, SHOT_WAITS, Session, Stop, View, WANTED, Waiting, proto,
+    };
+    use crate::proto::{Reply, Request};
 
     const SIDE: usize = 160;
 
@@ -895,9 +932,75 @@ mod tests {
         // One that cannot be taken is told of.
         waiting.shots.push_back((4, None, Vec::new()));
         drop(waiting);
-        use std::os::fd::AsFd;
         let (bytes, _) = proto::recv(theirs.as_fd(), true).unwrap().unwrap();
         assert!(matches!(Reply::decode(&bytes), Some(Reply::Failed(4, _))));
+    }
+
+    /// What braun has told the client at `socket`.
+    fn told(socket: &OwnedFd) -> Vec<Reply> {
+        std::iter::from_fn(|| proto::recv(socket.as_fd(), false).ok().flatten())
+            .filter_map(|(bytes, _)| Reply::decode(&bytes))
+            .collect()
+    }
+
+    /// Another app opens the camera while a photo of a client on its way
+    /// out still waits: the camera is the other's, whatever this client
+    /// wanted next, and it hears so unless it is done anyway.
+    #[test]
+    fn a_camera_taken_is_not_taken_back() {
+        let (ours, theirs) = proto::pair().unwrap();
+        let mut session = Session {
+            id: u64::MAX,
+            socket: Arc::new(ours),
+            zoom: 1.0,
+        };
+        let says = |request: Request| {
+            proto::send(theirs.as_fd(), &request.encode(), &[]).unwrap();
+        };
+        let later = Instant::now() + LAST_PHOTOS;
+        let front = || Stop::Open("front".into());
+
+        // The client has the camera: its photos are taken, then it goes on.
+        WANTED.store(session.id, Ordering::SeqCst);
+        assert_eq!(session.ends(&mut None, false), None);
+        let mut leaving = Some((front(), later));
+        assert_eq!(session.ends(&mut leaving, true), None);
+        assert_eq!(session.ends(&mut leaving, false), Some(front()));
+        let mut leaving = Some((front(), Instant::now() - LAST_PHOTOS));
+        assert_eq!(session.ends(&mut leaving, true), Some(front()));
+
+        // Closed and opened again meanwhile: known before the photos are
+        // done, and what is meant for the next camera is left for it.
+        let mut stop = Stop::Close;
+        session.reopened(&mut stop);
+        assert_eq!(stop, Stop::Close);
+        says(Request::Zoom(2.0));
+        says(Request::Shoot(7, None));
+        says(Request::Open("front".into()));
+        says(Request::Zoom(3.0));
+        session.reopened(&mut stop);
+        assert_eq!(stop, front());
+        assert_eq!(session.zoom, 2.0);
+        assert!(matches!(told(&theirs)[..], [Reply::Failed(7, _)]));
+
+        // Another session opens a camera.
+        WANTED.store(1, Ordering::SeqCst);
+        for next in [None, Some(front())] {
+            for waiting in [true, false] {
+                let mut leaving = next.clone().map(|stop| (stop, later));
+                assert_eq!(session.ends(&mut leaving, waiting), Some(Stop::Close));
+                assert!(matches!(told(&theirs)[..], [Reply::Failed(0, _)]));
+            }
+        }
+        let mut leaving = Some((Stop::Close, later));
+        assert_eq!(session.ends(&mut leaving, true), Some(Stop::Close));
+        assert!(told(&theirs).is_empty());
+
+        // The client is gone, its photos are not.
+        drop(theirs);
+        let mut stop = Stop::Close;
+        session.reopened(&mut stop);
+        assert_eq!(stop, Stop::Close);
     }
 
     #[test]
