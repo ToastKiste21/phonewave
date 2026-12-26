@@ -39,7 +39,8 @@ impl Service {
     /// `role` (main, ultrawide, telephoto, auxiliary, or empty), the `zoom`
     /// at which the main camera shows what it does (when the device says),
     /// its frame upright (`width`, `height`), whether it has a `lens` to
-    /// focus, whether it is `tuned` and whether it can record `video`.
+    /// focus, whether it is `tuned` whether it can record `video`
+    /// and whether it has a lamp, `light`.
     #[zbus(property)]
     fn cameras(&self) -> Vec<HashMap<String, OwnedValue>> {
         session::cameras(false)
@@ -59,6 +60,7 @@ impl Service {
                     ("lens".to_string(), owned(camera.lens.is_some())),
                     ("tuned".to_string(), owned(camera.tuned)),
                     ("video".to_string(), owned(session::records())),
+                    ("light".to_string(), owned(session::lamp(camera).is_some())),
                 ]);
                 if let Some(zoom) = camera.zoom {
                     description.insert("zoom".to_string(), owned(f64::from(zoom)));

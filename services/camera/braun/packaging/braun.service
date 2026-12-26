@@ -6,6 +6,9 @@ After=dbus.service
 Type=dbus
 BusName=org.braun
 ExecStart=/usr/bin/braun
+# The lamp, should braun end while it burns; what it was is in /run/braun.
+ExecStopPost=/usr/bin/braun --light-off
+RuntimeDirectory=braun
 User=braun
 Group=braun
 SupplementaryGroups=video render

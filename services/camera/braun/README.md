@@ -133,6 +133,22 @@ braun does not encode. `braun::record`, for clients, does: it puts the frames
 and the microphone (`parec`) on one clock and has `ffmpeg` write an MP4 with
 libx264 and AAC. `braun --no-video` offers no video.
 
+## Light
+
+A back camera says `light` when the kernel has a `white:flash` LED that braun
+may write. `Light(1)` burns it at half its brightness, for a video. With
+`Light(2)` it burns at its brightest for each photo: from the moment the photo
+has its place until its burst is in. Exposure and white balance settle in that
+light first, 10 to 45 frames, then the focus if the picture changed. The LED's
+strobe is not used.
+
+The lamp goes back to what it was, unless someone else has set it since, when
+the camera closes for whatever reason, when the client is gone, and when it
+has taken no frame for 15 s. What it was is kept in the service's
+`RuntimeDirectory`, and `braun --light-off`, the service's `ExecStopPost`, puts
+the lamp out after a braun that was stopped or killed. Without that directory
+no camera has a `light`.
+
 ## Photo
 
 A shot takes a bracketed raw burst around the exposure auto exposure chose:
@@ -237,7 +253,7 @@ and the one streaming hears `Failed(0, "another app took the camera")`.
 braunctl list
 braunctl cameras
 braunctl preview ov50e40 frame.ppm
-braunctl shot ov50e40 photo.jpg
+braunctl shot ov50e40 photo.jpg --exposure=1 --meter=0.5,0.3 --flash
 braunctl record ov50e40 video.mp4 10
 ```
 

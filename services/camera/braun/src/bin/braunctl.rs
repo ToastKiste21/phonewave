@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 
 use braun::camera;
 use braun::client::{self, Session};
-use braun::proto::{Reply, Request};
+use braun::proto::{LIGHT_FLASH, LIGHT_ON, Reply, Request};
 use braun::record::{self, Recorder};
 
 const USAGE: &str = "usage:
   braunctl list               the cameras, found here without the daemon
   braunctl cameras            the cameras braun offers
   braunctl preview ID FILE    one preview frame, as a PPM
-  braunctl shot ID FILE       a photo, as a JPEG
+  braunctl shot ID FILE [--flash] [--light] [--exposure=STOPS] [--meter=X,Y]
+                              a photo, as a JPEG
   braunctl record ID FILE SECONDS [WIDTHxHEIGHT] [--silent]
                               a video with the microphone, as an MP4; 1280x720
                               unless told otherwise";
@@ -33,7 +34,7 @@ fn main() -> ExitCode {
         }
         ["cameras"] => cameras(),
         ["preview", id, file] => preview(id, file),
-        ["shot", id, file] => shot(id, file),
+        ["shot", id, file, options @ ..] => shot(id, file, options),
         ["record", id, file, seconds, options @ ..] => record(id, file, seconds, options),
         _ => Err(USAGE.to_string()),
     };
@@ -140,6 +141,9 @@ fn cameras() -> Result<(), String> {
         if camera.video {
             println!("  records video");
         }
+        if camera.light {
+            println!("  has a lamp");
+        }
     }
     Ok(())
 }
@@ -150,6 +154,12 @@ fn settled(session: &mut Session, id: &str) -> Result<(Vec<u8>, u32, u32), Strin
     session
         .send(&Request::Open(id.to_string()), &[])
         .map_err(|error| error.to_string())?;
+    stream(session)
+}
+
+/// Streams the open camera until it has settled; the last frame, BGRA, and
+/// its size.
+fn stream(session: &mut Session) -> Result<(Vec<u8>, u32, u32), String> {
     let started = Instant::now();
     let mut frames = 0;
     loop {
@@ -161,7 +171,7 @@ fn settled(session: &mut Session, id: &str) -> Result<(Vec<u8>, u32, u32), Strin
                 ..
             }) => {
                 eprintln!(
-                    "braunctl: {id} open after {:.2} s: {width}x{height}{}",
+                    "braunctl: open after {:.2} s: {width}x{height}{}",
                     started.elapsed().as_secs_f32(),
                     if lens { ", focus" } else { "" }
                 );
@@ -203,9 +213,37 @@ fn preview(id: &str, file: &str) -> Result<(), String> {
     std::fs::write(file, ppm).map_err(|error| format!("{file}: {error}"))
 }
 
-fn shot(id: &str, file: &str) -> Result<(), String> {
+/// What the options of a photo ask of braun once the camera is open.
+fn asked(options: &[&str]) -> Option<Vec<Request>> {
+    options
+        .iter()
+        .map(|option| {
+            Some(match option.split_once('=') {
+                None if *option == "--flash" => Request::Light(LIGHT_FLASH),
+                None if *option == "--light" => Request::Light(LIGHT_ON),
+                Some(("--exposure", stops)) => Request::Exposure(stops.parse().ok()?),
+                Some(("--meter", point)) => {
+                    let (x, y) = point.split_once(',')?;
+                    Request::Focus(x.parse().ok()?, y.parse().ok()?)
+                }
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+fn shot(id: &str, file: &str, options: &[&str]) -> Result<(), String> {
+    let asked = asked(options).ok_or(USAGE)?;
     let mut session = Session::connect().map_err(|error| format!("braun: {error}"))?;
     settled(&mut session, id)?;
+    if !asked.is_empty() {
+        for request in &asked {
+            session
+                .send(request, &[])
+                .map_err(|error| error.to_string())?;
+        }
+        stream(&mut session)?;
+    }
     let jpeg = std::fs::File::create(file).map_err(|error| format!("{file}: {error}"))?;
     let started = Instant::now();
     session

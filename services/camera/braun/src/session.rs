@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::camera::{self, Camera};
+use crate::camera::{self, Camera, Facing};
 use crate::darkroom::{self, Darkroom, Place};
 use crate::device::Device;
 use crate::focus::{Focus, View};
 use crate::gpu::{Gpu, GpuSession};
 use crate::isp::{self, Exposure, Metering, Rendering, Tone};
+use crate::light::{Lamp, Light};
 use crate::photo::{self, Group};
 use crate::proto::{self, Reply, Request, Shared};
 
@@ -72,6 +73,11 @@ pub fn no_video() {
 /// is no reason to wake it: then recording may still fail.
 pub fn records() -> bool {
     !NO_VIDEO.load(Ordering::Relaxed) && !matches!(GPU.get(), Some(None))
+}
+
+/// The lamp that lights what `camera` sees.
+pub fn lamp(camera: &Camera) -> Option<Lamp> {
+    (camera.facing == Facing::Back).then(Lamp::find).flatten()
 }
 
 fn gpu() -> Option<Arc<Gpu>> {
@@ -397,6 +403,8 @@ impl Session {
         }
         let mut waiting = Waiting::new(self.socket.clone());
         let mut aim = Aim::default();
+        // Goes out on every way out of here.
+        let mut light = Light::new(lamp(&camera));
 
         let slot_bytes = isp::largest_preview(&camera);
         let mut shared = Shared::create(SLOTS * slot_bytes).map_err(failed)?;
@@ -454,7 +462,7 @@ impl Session {
                     }
                     Request::Zoom(zoom) => self.zoom = zoom,
                     Request::Exposure(stops) => aim.correct(stops),
-                    Request::Light(_) => {}
+                    Request::Light(asked) => light.ask(asked),
                     Request::Focus(x, y) => aim.tap(x, y, focus.as_mut()),
                     Request::Release(slot) => {
                         if let Some(held) = held.get_mut(slot as usize) {
@@ -497,20 +505,40 @@ impl Session {
                 continue;
             }
 
-            let entered = waiting.frame(|| DARKROOM.enter(memory, darkroom::free));
+            let measuring = focus.as_ref().is_some_and(Focus::measuring);
+            let mut ready = light.frame(since_exposure == 0 || measuring);
+            if waiting.frame(|| DARKROOM.enter(memory, darkroom::free)) {
+                if let Some(lit) = light.photo(exposure, &rendering, &camera) {
+                    exposure = lit;
+                    device
+                        .expose(exposure.lines, exposure.gain)
+                        .map_err(failed)?;
+                    since_exposure = 0;
+                }
+                ready = light.settled();
+            }
             // Sharp first, if the picture has changed. The phone may be on
             // its way into the pocket once the client is leaving.
-            if entered
+            if ready
                 && leaving.is_none()
                 && let Some(at) = focus.as_mut().and_then(Focus::hurry)
             {
                 device.focus(at).map_err(failed)?;
             }
+            if !light.settled() {
+                // The time to get sharp starts in the light.
+                waiting.frames = 0;
+            }
             let sharp = leaving.is_some() || !focus.as_ref().is_some_and(Focus::searching);
-            if let Some((shot, place)) = waiting.due(sharp) {
+            if light.settled()
+                && let Some((shot, place)) = waiting.due(sharp)
+            {
                 self.shoot(shot, place, &mut device, exposure, &rendering)
                     .map_err(failed)?;
                 // Back to the preview's exposure.
+                if let Some(before) = light.taken() {
+                    (exposure, rendering) = before;
+                }
                 device
                     .expose(exposure.lines, exposure.gain)
                     .map_err(failed)?;
@@ -604,6 +632,7 @@ impl Session {
                 && shared.write(slot * slot_bytes, bgra)
             {
                 held[slot] = true;
+                light.seen();
                 sequence += 1;
                 let frame = Reply::Frame {
                     slot: slot as u32,

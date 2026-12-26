@@ -23,6 +23,8 @@ pub mod gpu;
 #[cfg(feature = "service")]
 pub mod isp;
 #[cfg(feature = "service")]
+pub mod light;
+#[cfg(feature = "service")]
 pub mod media;
 #[cfg(feature = "service")]
 pub mod photo;
