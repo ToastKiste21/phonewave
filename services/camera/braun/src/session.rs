@@ -7,13 +7,13 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-use crate::camera::{self, Camera, Lens};
+use crate::camera::{self, Camera};
 use crate::device::Device;
+use crate::focus::{Focus, View};
 use crate::gpu::{Gpu, GpuSession};
 use crate::isp::{self, Exposure, Rendering, Tone};
 use crate::photo::{self, Group};
@@ -27,12 +27,8 @@ const AE_EVERY: usize = 3;
 /// The burst, relative to the exposure auto exposure chose: a group longer
 /// for the shadows, a shorter one, and a much shorter one for the lights.
 const BRACKET: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
-/// The focus sweep: coarse over the whole travel, then fine around the
-/// best coarse position. The steps are for a travel of `TRAVEL` positions
-/// and scale with the lens's.
-const COARSE: u32 = 80;
-const FINE: u32 = 16;
-const TRAVEL: u32 = 1023;
+/// Frames a photo waits for the focus at most: under two seconds.
+const SHOT_WAITS: usize = 50;
 /// Preview slots: one being written, one with the client, one spare.
 const SLOTS: usize = 3;
 /// Video slots: a fifth of a second for a client that is held up.
@@ -47,6 +43,8 @@ static SESSIONS: AtomicU64 = AtomicU64::new(1);
 static FOUND: Mutex<Option<Arc<Vec<Arc<Camera>>>>> = Mutex::new(None);
 /// Shared Vulkan compute context, initialized once on first camera open.
 static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
+/// Say what each focus search found (BRAUN_LOG_FOCUS=1).
+static LOG_FOCUS: LazyLock<bool> = LazyLock::new(|| std::env::var_os("BRAUN_LOG_FOCUS").is_some());
 /// No video is offered (braun --no-video).
 static NO_VIDEO: AtomicBool = AtomicBool::new(false);
 
@@ -151,39 +149,6 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
         .map(drop)
 }
 
-struct Sweep {
-    x: f32,
-    y: f32,
-    positions: Vec<u32>,
-    next: usize,
-    /// Frames to skip before the next measurement.
-    wait: usize,
-    scores: Vec<(u32, f32)>,
-    fine: bool,
-    travel: RangeInclusive<u32>,
-    coarse_step: u32,
-    fine_step: u32,
-}
-
-impl Sweep {
-    fn coarse(x: f32, y: f32, lens: &Lens) -> Self {
-        let span = lens.travel.end() - lens.travel.start();
-        let coarse_step = (COARSE * span / TRAVEL).max(1);
-        Self {
-            x,
-            y,
-            positions: lens.travel.clone().step_by(coarse_step as usize).collect(),
-            next: 0,
-            wait: 0,
-            scores: Vec::new(),
-            fine: false,
-            travel: lens.travel.clone(),
-            coarse_step,
-            fine_step: (FINE * span / TRAVEL).max(1),
-        }
-    }
-}
-
 /// Why streaming stopped.
 enum Stop {
     Open(String),
@@ -202,6 +167,37 @@ struct Recording {
     shared: Shared,
     held: [bool; VIDEO_SLOTS],
     slot_bytes: usize,
+}
+
+/// A photo asked for: its number, its size and the files it goes to.
+type Shot = (u32, Option<(u32, u32)>, Vec<OwnedFd>);
+
+/// Photos waiting for the focus. The client hears of those that are not taken.
+struct Waiting {
+    socket: Arc<OwnedFd>,
+    shots: Vec<Shot>,
+    frames: usize,
+}
+
+impl Waiting {
+    fn new(socket: Arc<OwnedFd>) -> Self {
+        Self {
+            socket,
+            shots: Vec::new(),
+            frames: 0,
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        for (shot, ..) in &self.shots {
+            tell(
+                &self.socket,
+                &Reply::Failed(*shot, "the camera closed".into()),
+            );
+        }
+    }
 }
 
 /// Sends `reply` on `socket`; a client that left hears nothing.
@@ -300,12 +296,14 @@ impl Session {
             .expose(exposure.lines, exposure.gain)
             .map_err(failed)?;
         let mut rendering = Rendering::neutral(&camera.colour);
-        let mut sweep = camera
+        let mut focus = camera
             .lens
             .as_ref()
-            .map(|lens| Sweep::coarse(0.5, 0.5, lens));
-        let mut focus = camera.lens.as_ref().map_or(0, |lens| lens.start);
-        device.focus(focus).map_err(failed)?;
+            .map(|lens| Focus::new(lens.travel.clone(), lens.start));
+        if let Some(lens) = &camera.lens {
+            device.focus(lens.start).map_err(failed)?;
+        }
+        let mut waiting = Waiting::new(self.socket.clone());
 
         let slot_bytes = isp::largest_preview(&camera);
         let mut shared = Shared::create(SLOTS * slot_bytes).map_err(failed)?;
@@ -345,8 +343,8 @@ impl Session {
                     Request::Close => return Ok(Stop::Close),
                     Request::Zoom(zoom) => self.zoom = zoom,
                     Request::Focus(x, y) => {
-                        if let Some(lens) = &camera.lens {
-                            sweep = Some(Sweep::coarse(x, y, lens));
+                        if let Some(focus) = &mut focus {
+                            device.focus(focus.aim(x, y)).map_err(failed)?;
                         }
                     }
                     Request::Release(slot) => {
@@ -354,6 +352,11 @@ impl Session {
                             *held = false;
                         }
                     }
+                    // A photo still waiting for the focus comes first.
+                    Request::Record(Some(_)) if !waiting.shots.is_empty() => tell(
+                        &self.socket,
+                        &Reply::RecordFailed("a photo is being taken".into()),
+                    ),
                     Request::Record(size) => {
                         recording = None;
                         if let Some(gpu) = &mut gpu_session {
@@ -379,14 +382,30 @@ impl Session {
                         &Reply::Failed(shot, "a video is being recorded".into()),
                     ),
                     Request::Shoot(shot, size) => {
-                        self.shoot(shot, size, fds, &mut device, exposure, &rendering)
-                            .map_err(failed)?;
-                        // Back to the preview's exposure.
-                        device
-                            .expose(exposure.lines, exposure.gain)
-                            .map_err(failed)?;
-                        since_exposure = 0;
+                        // Sharp first, if the picture has changed.
+                        if let Some(at) = focus.as_mut().and_then(Focus::hurry) {
+                            device.focus(at).map_err(failed)?;
+                        }
+                        waiting.shots.push((shot, size, fds));
                     }
+                }
+            }
+
+            waiting.frames += 1;
+            if waiting.shots.is_empty() {
+                waiting.frames = 0;
+            } else if !focus.as_ref().is_some_and(Focus::searching) || waiting.frames > SHOT_WAITS {
+                for (shot, size, fds) in std::mem::take(&mut waiting.shots) {
+                    self.shoot(shot, size, fds, &mut device, exposure, &rendering)
+                        .map_err(failed)?;
+                }
+                // Back to the preview's exposure.
+                device
+                    .expose(exposure.lines, exposure.gain)
+                    .map_err(failed)?;
+                since_exposure = 0;
+                if let Some(focus) = &mut focus {
+                    focus.interrupted();
                 }
             }
 
@@ -440,7 +459,10 @@ impl Session {
             // How the preview was rendered, for the video of the same frame.
             let shown = (rendering, exposure.digital);
             since_exposure += 1;
+            // A search compares frames: the exposure stays as it is.
+            let measuring = focus.as_ref().is_some_and(Focus::measuring);
             if since_exposure >= AE_EVERY
+                && !measuring
                 && let Some(next) = isp::meter(&stats, exposure, &camera)
             {
                 exposure = next;
@@ -450,10 +472,18 @@ impl Session {
                 since_exposure = 0;
             }
             isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
-            if let Some(active) = &mut sweep
-                && step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)?
+            let view = View {
+                bgra,
+                width: pw,
+                height: ph,
+            };
+            if let Some(focus) = &mut focus
+                && let Some(at) = focus.frame(&view, since_exposure == 0, recording.is_some())
             {
-                sweep = None;
+                device.focus(at).map_err(failed)?;
+                if *LOG_FOCUS && let Some(found) = focus.found() {
+                    eprintln!("braun: {}: focus {found}", camera.id);
+                }
             }
             // A client still reading every slot misses this frame.
             if let Some(slot) = held.iter().position(|held| !held)
@@ -584,57 +614,6 @@ impl Session {
         });
         Ok(())
     }
-}
-
-/// Measures the frame for the sweep and moves the lens on; true once the
-/// lens is at the sharpest position found.
-fn step_sweep(
-    sweep: &mut Sweep,
-    bgra: &[u8],
-    width: usize,
-    height: usize,
-    device: &Device,
-    focus: &mut u32,
-) -> std::io::Result<bool> {
-    if sweep.wait > 0 {
-        sweep.wait -= 1;
-        return Ok(false);
-    }
-    if sweep.next > 0 {
-        let at = sweep.positions[sweep.next - 1];
-        sweep.scores.push((
-            at,
-            isp::sharpness_slice(bgra, width, height, sweep.x, sweep.y),
-        ));
-    }
-    if sweep.next == sweep.positions.len() {
-        let best = sweep
-            .scores
-            .iter()
-            .fold((sweep.positions[0], f32::MIN), |a, &b| {
-                if b.1 > a.1 { b } else { a }
-            })
-            .0;
-        if sweep.fine {
-            *focus = best;
-            device.focus(best)?;
-            return Ok(true);
-        }
-        sweep.fine = true;
-        let start = best
-            .saturating_sub(sweep.coarse_step / 2)
-            .max(*sweep.travel.start());
-        let end = (best + sweep.coarse_step / 2).min(*sweep.travel.end());
-        sweep.positions = (start..=end).step_by(sweep.fine_step as usize).collect();
-        sweep.scores.clear();
-        sweep.next = 0;
-    }
-    let at = sweep.positions[sweep.next];
-    device.focus(at)?;
-    sweep.next += 1;
-    // The frame being exposed while the lens moves is soft; measure the next.
-    sweep.wait = 1;
-    Ok(false)
 }
 
 /// Takes the bracketed burst around `exposure`.

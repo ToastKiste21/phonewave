@@ -102,8 +102,13 @@ with the look, and the tone. The same pass gathers the statistics:
   cell near clipping goes to white only when it is near grey (a light
   source); a saturated colour that clips keeps its colour.
 - **Focus:** a contrast sweep where the camera has a lens. Coarse over the
-  travel, then fine around the best position. It runs when the camera opens
-  and on every focus request.
+  travel, then fine around the best position. It runs when the camera opens,
+  once the exposure has come to rest, and on every focus request. Then the
+  preview is watched: when it shows something else or has gone soft, the lens
+  climbs from where it stands to the sharpest position nearby, and a focus
+  request's point gives way to the middle. The exposure is held meanwhile, and
+  a photo waits until it is sharp, at most two seconds. `BRAUN_LOG_FOCUS=1`
+  logs what each search measured.
 - **Zoom:** crops the middle `1 / zoom` of the frame, in the preview, its
   metering and the photo.
 

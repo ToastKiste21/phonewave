@@ -899,31 +899,6 @@ pub fn ccm_at(colour: &Colour, ct: f32) -> [f32; 9] {
     std::array::from_fn(|index| a.m[index] + (b.m[index] - a.m[index]) * t)
 }
 
-/// How sharp `preview` is around (`x`, `y`), 0 to 1 across it: the green's
-/// gradient over its mean, so exposure changes do not move it.
-pub fn sharpness(preview: &Preview, x: f32, y: f32) -> f32 {
-    sharpness_slice(&preview.bgra, preview.width, preview.height, x, y)
-}
-
-pub fn sharpness_slice(bgra: &[u8], width: usize, height: usize, x: f32, y: f32) -> f32 {
-    let half = width.min(height) / 8;
-    let cx = (x * width as f32) as usize;
-    let cy = (y * height as f32) as usize;
-    let left = cx.saturating_sub(half).min(width - 2 * half - 1);
-    let top = cy.saturating_sub(half).min(height - 2 * half - 1);
-    let green = |x: usize, y: usize| bgra[(y * width + x) * 4 + 1] as f32;
-    let (mut gradient, mut sum) = (0f32, 0f32);
-    for y in top..top + 2 * half {
-        for x in left..left + 2 * half {
-            let here = green(x, y);
-            gradient += (green(x + 1, y) - here).powi(2) + (green(x, y + 1) - here).powi(2);
-            sum += here;
-        }
-    }
-    let mean = sum / (4 * half * half) as f32;
-    gradient / (mean * mean).max(1.0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve};
