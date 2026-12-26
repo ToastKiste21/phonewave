@@ -301,6 +301,23 @@ impl Camera {
         }
     }
 
+    /// The samples of a raw frame row from its left edge on, as many as fit
+    /// `out`: what `sample` says of each.
+    pub fn samples(&self, row: &[u8], out: &mut [u16]) {
+        match self.pipeline {
+            Pipeline::QcomCamss => {
+                for (x, out) in out.iter_mut().enumerate() {
+                    *out = self.sample(row, x) as u16;
+                }
+            }
+            Pipeline::MtkSeninf { .. } => {
+                for (out, &bytes) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+                    *out = u16::from_le_bytes(bytes) >> 4;
+                }
+            }
+        }
+    }
+
     /// The frame's size once turned upright.
     pub fn upright(&self) -> (u32, u32) {
         let (width, height) = turned(self.width as usize, self.height as usize, self.rotation);
@@ -645,6 +662,20 @@ pub(crate) mod tests {
             colour: Colour::untuned(),
             tuned: false,
             notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_row_of_samples_is_each_of_them() {
+        let mut camera = camera(32, 2);
+        let row: Vec<u8> = (0..64u32).map(|at| (at * 37 + 11) as u8).collect();
+        for pipeline in [camera.pipeline.clone(), Pipeline::QcomCamss] {
+            camera.pipeline = pipeline;
+            let mut samples = [0; 32];
+            camera.samples(&row, &mut samples);
+            for (x, &sample) in samples.iter().enumerate() {
+                assert_eq!(f32::from(sample), camera.sample(&row, x));
+            }
         }
     }
 

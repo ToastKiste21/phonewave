@@ -207,6 +207,11 @@ own while the preview goes on:
    The image is turned upright. A front camera's preview is mirrored,
    as a mirror would show it; its photo is not, so text in it reads.
 
+The rows are spread over the cores but two, six at most, at a lower priority
+than the preview (`src/bands.rs`); the photo is the same to the last bit
+whatever their number. `cargo test --release --lib -- --ignored --nocapture
+how_long` measures a whole one.
+
 At most two photos are developed at once, and a second only when memory has
 room for it and 300 MB more: a burst of a 12 megapixel camera and its
 development take some 600 MB. A further shot waits: its burst and `Captured`

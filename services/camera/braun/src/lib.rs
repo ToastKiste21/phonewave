@@ -9,6 +9,8 @@ pub mod proto;
 pub mod record;
 
 #[cfg(feature = "service")]
+mod bands;
+#[cfg(feature = "service")]
 pub mod bus;
 #[cfg(feature = "service")]
 pub mod camera;

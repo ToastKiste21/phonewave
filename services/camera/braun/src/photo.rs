@@ -7,7 +7,9 @@
 
 use std::fs::File;
 use std::io::Write;
+use std::ops::Range;
 
+use crate::bands::each;
 use crate::camera::{Camera, place, turned};
 use crate::isp::{self, Rendering, Shader, TONE_RANGE, Tone, lift};
 
@@ -33,6 +35,11 @@ const BLOWN: f32 = 1.5;
 /// The most a bracket is taken to be off the exposure asked for.
 const BRACKET_OFF: f32 = 1.2;
 const QUALITY: u8 = 92;
+/// Rows of cells one thread takes at a time, and rows of the photo.
+const BAND: usize = 16;
+const PHOTO_BAND: usize = 128;
+/// One more than the sum of two raw samples can be: they have 12 bits at most.
+const GREENS: usize = 2 * 4095 + 1;
 
 /// Frames taken at one exposure.
 pub struct Group {
@@ -63,50 +70,83 @@ impl Plane {
     }
 }
 
-type Rgb = [Plane; 3];
-
 /// A frame's green per cell over black, which frames are aligned on, and
 /// the cells where any sample clipped.
 fn green(data: &[u8], stride: usize, camera: &Camera) -> (Plane, Vec<bool>) {
     let (width, height) = (camera.width as usize / 2, camera.height as usize / 2);
     let mut plane = Plane::new(width, height);
     let mut clipped = vec![false; width * height];
+    // The green of a cell's upper row; the lower row's is beside it.
     let cell = camera.bayer.cell();
-    for y in 0..height {
-        let rows = [
-            &data[2 * y * stride..][..stride],
-            &data[(2 * y + 1) * stride..][..stride],
-        ];
-        for x in 0..width {
-            let raw = cell.map(|(dx, dy)| camera.sample(rows[dy], 2 * x + dx));
-            let at = y * width + x;
-            clipped[at] = raw.iter().any(|&value| value >= camera.clip);
-            plane.data[at] = (raw[1] + raw[2]) * 0.5 - camera.black;
+    let upper = if cell[1].1 == 0 { cell[1].0 } else { cell[2].0 };
+    let bands = plane.data.chunks_mut(BAND * width);
+    let bands = bands.zip(clipped.chunks_mut(BAND * width)).enumerate();
+    each(bands, |(nth, (greens, clipped))| {
+        let mut rows = [vec![0u16; 2 * width], vec![0u16; 2 * width]];
+        let lines = greens.chunks_mut(width).zip(clipped.chunks_mut(width));
+        for (y, (greens, clipped)) in lines.enumerate() {
+            let y = 2 * (nth * BAND + y);
+            for (row, samples) in rows.iter_mut().enumerate() {
+                camera.samples(&data[(y + row) * stride..][..stride], samples);
+            }
+            let pairs = rows[0]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(rows[1].as_chunks::<2>().0);
+            let out = greens.iter_mut().zip(clipped);
+            for ((above, below), (green, clipped)) in pairs.zip(out) {
+                let most = above[0].max(above[1]).max(below[0]).max(below[1]);
+                *clipped = f32::from(most) >= camera.clip;
+                *green = green_of(above[upper] + below[1 - upper], camera.black);
+            }
         }
-    }
+    });
     (plane, clipped)
 }
 
-/// Log radiance of the green.
-fn guide(green: &Plane, exposure: f32) -> Plane {
+/// The green over black of a cell whose two greens sum up to `sum`.
+fn green_of(sum: u16, black: f32) -> f32 {
+    f32::from(sum) * 0.5 - black
+}
+
+/// Log radiance of the green. There are only so many greens, so the logarithm
+/// of each is taken once.
+fn guide(green: &Plane, exposure: f32, black: f32) -> Plane {
+    let logs: Vec<f32> = (0..GREENS as u16)
+        .map(|sum| (1.0 + green_of(sum, black).max(0.0) / exposure * 1e4).ln())
+        .collect();
     let mut plane = Plane::new(green.width, green.height);
-    for (out, &value) in plane.data.iter_mut().zip(&green.data) {
-        *out = (1.0 + value.max(0.0) / exposure * 1e4).ln();
-    }
+    let size = BAND * green.width;
+    let bands = plane.data.chunks_mut(size).zip(green.data.chunks(size));
+    each(bands, |(out, greens)| {
+        for (out, &value) in out.iter_mut().zip(greens) {
+            let sum = ((value + black) * 2.0 + 0.5) as usize;
+            *out = logs[sum.min(GREENS - 1)];
+        }
+    });
     plane
 }
 
 fn halve(plane: &Plane) -> Plane {
     let mut out = Plane::new(plane.width / 2, plane.height / 2);
-    for y in 0..out.height {
-        for x in 0..out.width {
-            out.data[y * out.width + x] = 0.25
-                * (plane.at(2 * x, 2 * y)
-                    + plane.at(2 * x + 1, 2 * y)
-                    + plane.at(2 * x, 2 * y + 1)
-                    + plane.at(2 * x + 1, 2 * y + 1));
-        }
-    }
+    let width = out.width;
+    each(
+        out.data.chunks_mut(BAND * width).enumerate(),
+        |(nth, out)| {
+            for (y, out) in out.chunks_mut(width).enumerate() {
+                let y = 2 * (nth * BAND + y);
+                let row = |y: usize| {
+                    plane.data[y * plane.width..][..plane.width]
+                        .as_chunks::<2>()
+                        .0
+                };
+                for ((out, above), below) in out.iter_mut().zip(row(y)).zip(row(y + 1)) {
+                    *out = 0.25 * (above[0] + above[1] + below[0] + below[1]);
+                }
+            }
+        },
+    );
     out
 }
 
@@ -187,17 +227,20 @@ fn search(reference: &[Plane], frame: &[Plane]) -> (i32, i32) {
         if a.width <= 2 * margin || a.height <= 2 * margin {
             continue;
         }
+        let mut shifts: Vec<(f32, i32, i32)> = (-search..=search)
+            .flat_map(|oy| (-search..=search).map(move |ox| (f32::MAX, dx + ox, dy + oy)))
+            .filter(|&(_, cx, cy)| {
+                (cx.unsigned_abs() as usize) < margin && (cy.unsigned_abs() as usize) < margin
+            })
+            .collect();
+        each(shifts.iter_mut(), |(score, cx, cy)| {
+            *score = unlikeness(a, b, *cx, *cy, margin);
+        });
+        // The first of the most alike.
         let mut best = (f32::MAX, dx, dy);
-        for oy in -search..=search {
-            for ox in -search..=search {
-                let (cx, cy) = (dx + ox, dy + oy);
-                if cx.unsigned_abs() as usize >= margin || cy.unsigned_abs() as usize >= margin {
-                    continue;
-                }
-                let score = unlikeness(a, b, cx, cy, margin);
-                if score < best.0 {
-                    best = (score, cx, cy);
-                }
+        for shift in shifts {
+            if shift.0 < best.0 {
+                best = shift;
             }
         }
         (dx, dy) = (best.1, best.2);
@@ -227,17 +270,34 @@ impl Still {
     fn of((green, clipped): &(Plane, Vec<bool>), exposure: f32, (dx, dy): (i32, i32)) -> Self {
         let mut light = Plane::new(green.width / 2, green.height / 2);
         let mut held = vec![true; light.data.len()];
-        let columns: Vec<usize> = (0..light.width * 2)
-            .map(|x| (x as i32 + dx).clamp(0, green.width as i32 - 1) as usize)
-            .collect();
-        for y in 0..light.height * 2 {
-            let row = (y as i32 + dy).clamp(0, green.height as i32 - 1) as usize * green.width;
-            for (x, column) in columns.iter().enumerate() {
-                let at = y / 2 * light.width + x / 2;
-                light.data[at] += green.data[row + column] * 0.25 / exposure;
-                held[at] &= !clipped[row + column];
+        let width = light.width;
+        let bands = light.data.chunks_mut(BAND * width);
+        let bands = bands.zip(held.chunks_mut(BAND * width)).enumerate();
+        each(bands, |(nth, (light, held))| {
+            let mut greens = vec![0.0; 2 * width];
+            let mut clips = vec![false; 2 * width];
+            let lines = light.chunks_mut(width).zip(held.chunks_mut(width));
+            for (y, (light, held)) in lines.enumerate() {
+                for row in 0..2 {
+                    let y = (2 * (nth * BAND + y) + row) as i32 + dy;
+                    let start = y.clamp(0, green.height as i32 - 1) as usize * green.width;
+                    moved(
+                        &green.data[start..][..green.width],
+                        dx,
+                        held_to,
+                        &mut greens,
+                    );
+                    moved(&clipped[start..][..green.width], dx, held_to, &mut clips);
+                    for (light, pair) in light.iter_mut().zip(greens.as_chunks::<2>().0) {
+                        *light += pair[0] * 0.25 / exposure;
+                        *light += pair[1] * 0.25 / exposure;
+                    }
+                    for (held, pair) in held.iter_mut().zip(clips.as_chunks::<2>().0) {
+                        *held &= !(pair[0] | pair[1]);
+                    }
+                }
             }
-        }
+        });
         Self {
             light,
             held,
@@ -267,14 +327,16 @@ impl Still {
     fn shares(&self, other: &mut Still) -> Option<Shares> {
         let (width, height) = (self.light.width, self.light.height);
         let (across, down) = (width.div_ceil(TILE), height.div_ceil(TILE));
-        let tiles = || (0..down).flat_map(move |y| (0..across).map(move |x| (x * TILE, y * TILE)));
         let blocks = |(left, top): (usize, usize)| {
             (top..(top + TILE).min(height)).flat_map(move |y| {
                 (left..(left + TILE).min(width)).map(move |x| (x, y, y * width + x))
             })
         };
-        let mut ratios: Vec<f32> = tiles()
-            .filter_map(|tile| {
+        let tile_at = |at: usize| (at % across * TILE, at / across * TILE);
+        let mut ratios = vec![None; across * down];
+        each(ratios.chunks_mut(across).enumerate(), |(row, ratios)| {
+            for (column, ratio) in ratios.iter_mut().enumerate() {
+                let tile = tile_at(row * across + column);
                 let (mut ours, mut theirs, mut n) = (0.0, 0.0, 0);
                 for (.., at) in blocks(tile).filter(|&(.., at)| self.held[at] && other.held[at]) {
                     ours += self.light.data[at];
@@ -283,9 +345,10 @@ impl Still {
                 }
                 // Not from the dark, where black decides.
                 let floor = 16.0 * n as f32 * self.grain.max(other.grain);
-                (n > 0 && ours > floor && theirs > floor).then(|| ours / theirs)
-            })
-            .collect();
+                *ratio = (n > 0 && ours > floor && theirs > floor).then(|| ours / theirs);
+            }
+        });
+        let mut ratios: Vec<f32> = ratios.into_iter().flatten().collect();
         if !ratios.is_empty() {
             let middle = ratios.len() / 2;
             let ratio = *ratios.select_nth_unstable_by(middle, f32::total_cmp).1;
@@ -296,51 +359,56 @@ impl Still {
         }
 
         let (a, b) = (&self.light.data, &other.light.data);
-        let rough: Vec<f32> = tiles()
-            .map(|tile| {
-                let (mut apart, mut light, mut n) = (0f32, 0f32, 0);
-                let mut uneven = [(0f32, 0); 2];
-                for (x, y, at) in blocks(tile) {
-                    // What clipped is at least as bright as it says.
-                    apart += match (self.held[at], other.held[at]) {
-                        (true, true) => a[at] - b[at],
-                        (false, true) => (a[at] - b[at]).max(0.0),
-                        (true, false) => (b[at] - a[at]).max(0.0),
-                        (false, false) => continue,
-                    }
-                    .powi(2);
-                    light += a[at];
-                    n += 1;
-                    for next in [
-                        (x + 1 < width).then_some(at + 1),
-                        (y + 1 < height).then_some(at + width),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        for ((sum, pairs), frame) in uneven.iter_mut().zip([self, &*other]) {
-                            if frame.held[at] && frame.held[next] {
-                                *sum += (frame.light.data[next] - frame.light.data[at]).powi(2);
-                                *pairs += 1;
-                            }
+        let other = &*other;
+        let share_of = |tile| {
+            let (mut apart, mut light, mut n) = (0f32, 0f32, 0);
+            let mut uneven = [(0f32, 0); 2];
+            for (x, y, at) in blocks(tile) {
+                // What clipped is at least as bright as it says.
+                apart += match (self.held[at], other.held[at]) {
+                    (true, true) => a[at] - b[at],
+                    (false, true) => (a[at] - b[at]).max(0.0),
+                    (true, false) => (b[at] - a[at]).max(0.0),
+                    (false, false) => continue,
+                }
+                .powi(2);
+                light += a[at];
+                n += 1;
+                for next in [
+                    (x + 1 < width).then_some(at + 1),
+                    (y + 1 < height).then_some(at + width),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for ((sum, pairs), frame) in uneven.iter_mut().zip([self, other]) {
+                        if frame.held[at] && frame.held[next] {
+                            *sum += (frame.light.data[next] - frame.light.data[at]).powi(2);
+                            *pairs += 1;
                         }
                     }
                 }
-                // Light that clipped in both says nothing.
-                if n < TILE * TILE / 4 {
-                    return 1.0;
-                }
-                let n = n as f32;
-                let expected = uneven
-                    .iter()
-                    .map(|&(sum, pairs)| 0.5 * sum / pairs.max(1) as f32)
-                    .sum::<f32>()
-                    + self.grain.max(other.grain).powi(2)
-                    + (SAME_LIGHT * light / n).powi(2);
-                let unlike = apart / n / expected;
-                ((MOVED - unlike) / (MOVED - STILL)).clamp(0.0, 1.0)
-            })
-            .collect();
+            }
+            // Light that clipped in both says nothing.
+            if n < TILE * TILE / 4 {
+                return 1.0;
+            }
+            let n = n as f32;
+            let expected = uneven
+                .iter()
+                .map(|&(sum, pairs)| 0.5 * sum / pairs.max(1) as f32)
+                .sum::<f32>()
+                + self.grain.max(other.grain).powi(2)
+                + (SAME_LIGHT * light / n).powi(2);
+            let unlike = apart / n / expected;
+            ((MOVED - unlike) / (MOVED - STILL)).clamp(0.0, 1.0)
+        };
+        let mut rough = vec![0.0; across * down];
+        each(rough.chunks_mut(across).enumerate(), |(row, shares)| {
+            for (column, share) in shares.iter_mut().enumerate() {
+                *share = share_of(tile_at(row * across + column));
+            }
+        });
         if rough.iter().all(|&share| share == 1.0) {
             return None;
         }
@@ -398,66 +466,113 @@ fn fold(index: isize, length: usize) -> usize {
     folded.clamp(0, length - 1) as usize
 }
 
+/// Samples `by` further along a row than the nearest one it has: that one.
+fn held_to(index: isize, length: usize) -> usize {
+    index.clamp(0, length as isize - 1) as usize
+}
+
+/// `row` moved by `by`: each of `out` is the one that far along from it, and
+/// past the ends the one `outside` says, of an index and the row's length.
+fn moved<T: Copy>(row: &[T], by: i32, outside: impl Fn(isize, usize) -> usize, out: &mut [T]) {
+    let (length, by) = (row.len() as isize, by as isize);
+    // Of `out`, what lies inside the row.
+    let end = (length - by).clamp(0, out.len() as isize);
+    let start = (-by).clamp(0, end);
+    let from = (start + by).max(0) as usize;
+    let (start, end) = (start as usize, end as usize);
+    if start < end {
+        out[start..end].copy_from_slice(&row[from..from + end - start]);
+    }
+    for x in (0..start).chain(end..out.len()) {
+        out[x] = row[outside(x as isize + by, row.len())];
+    }
+}
+
 /// Malvar-He-Cutler demosaicing of a linear mosaic whose cells are laid
-/// out as `cell` (red, two greens, blue).
-fn demosaic(mosaic: &Plane, cell: [(usize, usize); 4]) -> Rgb {
-    let (width, height) = (mosaic.width, mosaic.height);
-    let mut colour_of = [[1usize; 2]; 2];
-    colour_of[cell[0].1][cell[0].0] = 0;
-    colour_of[cell[3].1][cell[3].0] = 2;
-    // The row of the cell red is on.
-    let red_row = cell[0].1;
-    let mut rgb: Rgb = [
-        Plane::new(width, height),
-        Plane::new(width, height),
-        Plane::new(width, height),
-    ];
-    for y in 0..height {
-        let rows: [usize; 5] =
-            std::array::from_fn(|tap| fold(y as isize + tap as isize - 2, height) * width);
-        for x in 0..width {
-            let cols: [usize; 5] =
-                std::array::from_fn(|tap| fold(x as isize + tap as isize - 2, width));
-            let p = |dx: usize, dy: usize| mosaic.data[rows[dy] + cols[dx]];
-            let c = p(2, 2);
-            let cross = p(2, 1) + p(2, 3) + p(1, 2) + p(3, 2);
-            let far = p(2, 0) + p(2, 4) + p(0, 2) + p(4, 2);
-            let diagonal = p(1, 1) + p(3, 1) + p(1, 3) + p(3, 3);
-            let across = p(1, 2) + p(3, 2);
-            let down = p(2, 1) + p(2, 3);
-            let far_across = p(0, 2) + p(4, 2);
-            let far_down = p(2, 0) + p(2, 4);
-            let at = y * width + x;
-            let (r, g, b) = match colour_of[y % 2][x % 2] {
-                0 | 2 => {
-                    let green = (4.0 * c + 2.0 * cross - far) / 8.0;
-                    let other = (6.0 * c + 2.0 * diagonal - 1.5 * far) / 8.0;
-                    if colour_of[y % 2][x % 2] == 0 {
-                        (c, green, other)
-                    } else {
-                        (other, green, c)
-                    }
-                }
-                _ => {
-                    // Green: the colour of the row's neighbours, and the
-                    // colour of the column's.
-                    let by_row =
-                        (5.0 * c + 4.0 * across - diagonal - far_across + 0.5 * far_down) / 8.0;
-                    let by_column =
-                        (5.0 * c + 4.0 * down - diagonal - far_down + 0.5 * far_across) / 8.0;
-                    if y % 2 == red_row {
-                        (by_row, c, by_column)
-                    } else {
-                        (by_column, c, by_row)
-                    }
-                }
-            };
-            rgb[0].data[at] = r;
-            rgb[1].data[at] = g;
-            rgb[2].data[at] = b;
+/// out in one way, a piece of a row at a time.
+struct Demosaic<'a> {
+    mosaic: &'a Plane,
+    colour_of: [[usize; 2]; 2],
+    /// The row of the cell red is on.
+    red_row: usize,
+}
+
+impl<'a> Demosaic<'a> {
+    /// Of a `mosaic` with cells laid out as `cell` (red, two greens, blue).
+    fn new(mosaic: &'a Plane, cell: [(usize, usize); 4]) -> Self {
+        let mut colour_of = [[1usize; 2]; 2];
+        colour_of[cell[0].1][cell[0].0] = 0;
+        colour_of[cell[3].1][cell[3].0] = 2;
+        Self {
+            mosaic,
+            colour_of,
+            red_row: cell[0].1,
         }
     }
-    rgb
+
+    /// The colours of row `y` from column `left` on, as many as fit `out`.
+    fn row(&self, y: usize, left: usize, out: &mut [[f32; 3]]) {
+        let (width, height) = (self.mosaic.width, self.mosaic.height);
+        let rows: [&[f32]; 5] = std::array::from_fn(|tap| {
+            let y = fold(y as isize + tap as isize - 2, height);
+            &self.mosaic.data[y * width..][..width]
+        });
+        // Two samples to either side, folded back at the edges only.
+        let right = left + out.len();
+        let start = left.max(2).min(right) - left;
+        let end = right.min(width.saturating_sub(2)).max(left + start) - left;
+        for x in (0..start).chain(end..out.len()) {
+            let columns: [usize; 5] =
+                std::array::from_fn(|tap| fold((left + x) as isize + tap as isize - 2, width));
+            let taps = rows.map(|row| columns.map(|column| row[column]));
+            out[x] = self.colour(y, left + x, &taps);
+        }
+        if start < end {
+            let windows = rows.map(|row| &row[left + start - 2..left + end + 2]);
+            for (x, out) in out[start..end].iter_mut().enumerate() {
+                let taps = windows.map(|row| *row[x..].first_chunk::<5>().unwrap());
+                *out = self.colour(y, left + start + x, &taps);
+            }
+        }
+    }
+
+    /// The colour at (`x`, `y`), from the samples two around it.
+    #[inline(always)]
+    fn colour(&self, y: usize, x: usize, taps: &[[f32; 5]; 5]) -> [f32; 3] {
+        let p = |dx: usize, dy: usize| taps[dy][dx];
+        let c = p(2, 2);
+        let cross = p(2, 1) + p(2, 3) + p(1, 2) + p(3, 2);
+        let far = p(2, 0) + p(2, 4) + p(0, 2) + p(4, 2);
+        let diagonal = p(1, 1) + p(3, 1) + p(1, 3) + p(3, 3);
+        let across = p(1, 2) + p(3, 2);
+        let down = p(2, 1) + p(2, 3);
+        let far_across = p(0, 2) + p(4, 2);
+        let far_down = p(2, 0) + p(2, 4);
+        match self.colour_of[y % 2][x % 2] {
+            colour @ (0 | 2) => {
+                let green = (4.0 * c + 2.0 * cross - far) / 8.0;
+                let other = (6.0 * c + 2.0 * diagonal - 1.5 * far) / 8.0;
+                if colour == 0 {
+                    [c, green, other]
+                } else {
+                    [other, green, c]
+                }
+            }
+            _ => {
+                // Green: the colour of the row's neighbours, and the
+                // colour of the column's.
+                let by_row =
+                    (5.0 * c + 4.0 * across - diagonal - far_across + 0.5 * far_down) / 8.0;
+                let by_column =
+                    (5.0 * c + 4.0 * down - diagonal - far_down + 0.5 * far_across) / 8.0;
+                if y % 2 == self.red_row {
+                    [by_row, c, by_column]
+                } else {
+                    [by_column, c, by_row]
+                }
+            }
+        }
+    }
 }
 
 /// A burst on one mosaic.
@@ -500,8 +615,10 @@ fn merge(groups: Vec<Group>, camera: &Camera, stride: usize, wb: [f32; 3]) -> Me
     };
     let kept_at = groups[chosen].exposure;
     let mut still = Still::of(&first, kept_at, (0, 0));
-    let reference = pyramid(guide(&first.0, kept_at), levels);
-    drop(first);
+    let reference = pyramid(guide(&first.0, kept_at, camera.black), levels);
+    // The first frame's green is needed again right away; the middle group's
+    // would only take room until then.
+    let mut first = (chosen == 0).then_some(first);
     let mut kept = Vec::new();
 
     for (nth, group) in groups.into_iter().enumerate() {
@@ -510,11 +627,16 @@ fn merge(groups: Vec<Group>, camera: &Camera, stride: usize, wb: [f32; 3]) -> Me
         let mut taken = vec![0f32; cells_x * cells_y];
         let mut clipped = vec![false; cells_x * cells_y];
         for (index, frame) in group.frames.into_iter().enumerate() {
-            let seen = green(&frame, stride, camera);
+            let seen = first
+                .take()
+                .unwrap_or_else(|| green(&frame, stride, camera));
             let (dx, dy) = if (nth, index) == (chosen, 0) {
                 (0, 0)
             } else {
-                align(&reference, &pyramid(guide(&seen.0, exposure), levels))
+                align(
+                    &reference,
+                    &pyramid(guide(&seen.0, exposure, camera.black), levels),
+                )
             };
             let mut other = Still::of(&seen, exposure, (dx, dy));
             let shares = still.shares(&mut other);
@@ -523,48 +645,70 @@ fn merge(groups: Vec<Group>, camera: &Camera, stride: usize, wb: [f32; 3]) -> Me
             }
             drop(other);
             let clip = seen.1;
-            let mut share = vec![1f32; cells_x];
-            for y in 0..cells_y {
-                if let Some(shares) = &shares {
-                    shares.row(y, &mut share);
-                }
-                let cells = y * cells_x..(y + 1) * cells_x;
-                let sy = (y as i32 + dy).clamp(0, cells_y as i32 - 1) as usize;
-                for (x, at) in cells.enumerate() {
-                    let sx = (x as i32 + dx).clamp(0, cells_x as i32 - 1) as usize;
-                    clipped[at] |= share[x] > 0.0 && clip[sy * cells_x + sx];
-                    taken[at] += share[x];
-                }
-                for y in 2 * y..2 * y + 2 {
-                    let sy = fold(y as isize + 2 * dy as isize, height);
-                    let row = &frame[sy * stride..][..stride];
-                    let out = &mut sum.data[y * width..][..width];
-                    for (x, value) in out.iter_mut().enumerate() {
-                        let share = share[x / 2];
-                        if share > 0.0 {
-                            let sample =
-                                camera.sample(row, fold(x as isize + 2 * dx as isize, width));
-                            *value += share * (sample - camera.black);
+            let bands = sum.data.chunks_mut(2 * BAND * width);
+            let bands = bands.zip(taken.chunks_mut(BAND * cells_x));
+            let bands = bands.zip(clipped.chunks_mut(BAND * cells_x)).enumerate();
+            each(bands, |(nth, ((sum, taken), clipped))| {
+                let mut share = vec![1f32; cells_x];
+                let mut clips = vec![false; cells_x];
+                let mut samples = vec![0u16; width];
+                let mut laid = vec![0u16; width];
+                let lines = taken.chunks_mut(cells_x).zip(clipped.chunks_mut(cells_x));
+                for (y, ((taken, clipped), sum)) in lines.zip(sum.chunks_mut(2 * width)).enumerate()
+                {
+                    let y = nth * BAND + y;
+                    if let Some(shares) = &shares {
+                        shares.row(y, &mut share);
+                    }
+                    let sy = (y as i32 + dy).clamp(0, cells_y as i32 - 1) as usize;
+                    moved(&clip[sy * cells_x..][..cells_x], dx, held_to, &mut clips);
+                    for ((clipped, &clip), &share) in clipped.iter_mut().zip(&clips).zip(&share) {
+                        *clipped |= (share > 0.0) & clip;
+                    }
+                    for (taken, &share) in taken.iter_mut().zip(&share) {
+                        *taken += share;
+                    }
+                    for (y, out) in (2 * y..).zip(sum.chunks_mut(width)) {
+                        let sy = fold(y as isize + 2 * dy as isize, height);
+                        camera.samples(&frame[sy * stride..][..stride], &mut samples);
+                        moved(&samples, 2 * dx, fold, &mut laid);
+                        let pairs = out.as_chunks_mut::<2>().0.iter_mut();
+                        for ((out, laid), &share) in pairs.zip(laid.as_chunks::<2>().0).zip(&share)
+                        {
+                            // A share of nothing adds nothing.
+                            out[0] += share * (f32::from(laid[0]) - camera.black);
+                            out[1] += share * (f32::from(laid[1]) - camera.black);
                         }
                     }
                 }
-            }
+            });
             if (nth, index) == (chosen, 0) {
                 kept = frame;
             }
         }
-        for y in 0..height {
-            for x in 0..width {
-                if !clipped[y / 2 * cells_x + x / 2] {
-                    numerator.data[y * width + x] += sum.data[y * width + x];
+        let bands = numerator.data.chunks_mut(2 * BAND * width);
+        let bands = bands.zip(weights.chunks_mut(BAND * cells_x)).enumerate();
+        each(bands, |(nth, (numerator, weights))| {
+            let first = nth * BAND;
+            for (y, out) in numerator.chunks_mut(width).enumerate() {
+                let sum = &sum.data[(2 * first + y) * width..][..width];
+                let clipped = &clipped[(first + y / 2) * cells_x..][..cells_x];
+                let pairs = out.as_chunks_mut::<2>().0.iter_mut();
+                for ((out, sum), &clip) in pairs.zip(sum.as_chunks::<2>().0).zip(clipped) {
+                    if !clip {
+                        out[0] += sum[0];
+                        out[1] += sum[1];
+                    }
                 }
             }
-        }
-        for ((weight, &taken), &clip) in weights.iter_mut().zip(&taken).zip(&clipped) {
-            if !clip {
-                *weight += taken * exposure;
+            let cells = first * cells_x..;
+            let seen = taken[cells.clone()].iter().zip(&clipped[cells]);
+            for (weight, (&taken, &clip)) in weights.iter_mut().zip(seen) {
+                if !clip {
+                    *weight += taken * exposure;
+                }
             }
-        }
+        });
         if exposure == shortest {
             shortest_clipped = clipped;
         }
@@ -638,23 +782,36 @@ pub fn develop(
     let mut channel_of = [[1usize; 2]; 2];
     channel_of[cell[0].1][cell[0].0] = 0;
     channel_of[cell[3].1][cell[3].0] = 2;
-    let mut shader = Shader::new(cells_x);
-    for y in 0..height {
-        if y % 2 == 0 {
-            shader.row(&rendering.shading, y / 2, cells_y);
+    let bands = numerator.data.chunks_mut(2 * BAND * width).enumerate();
+    each(bands, |(nth, rows)| {
+        let mut shader = Shader::new(cells_x);
+        for (y, row) in rows.chunks_mut(width).enumerate() {
+            let y = 2 * BAND * nth + y;
+            if y % 2 == 0 {
+                shader.row(&rendering.shading, y / 2, cells_y);
+            }
+            let weights = &weights[y / 2 * cells_x..][..cells_x];
+            let [even, odd] = channel_of[y % 2];
+            for (x, (pair, &weight)) in row
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(weights)
+                .enumerate()
+            {
+                *pair = if weight > 0.0 {
+                    let gains = shader.at(x);
+                    [
+                        pair[0] / weight * gains[even],
+                        pair[1] / weight * gains[odd],
+                    ]
+                } else {
+                    [level; 2]
+                };
+            }
         }
-        for x in 0..width {
-            let weight = weights[y / 2 * cells_x + x / 2];
-            let value = &mut numerator.data[y * width + x];
-            *value = if weight > 0.0 {
-                *value / weight * shader.at(x / 2)[channel_of[y % 2][x % 2]]
-            } else {
-                level
-            };
-        }
-    }
-    let rgb = demosaic(&numerator, camera.bayer.cell());
-    drop(numerator);
+    });
+    drop(weights);
     let merged = started.elapsed();
 
     // White balance, the preview's digital gain, the matrix, the tone the
@@ -667,32 +824,37 @@ pub fn develop(
     let tone = Tone::new();
     let (out_width, out_height) = turned(width, height, camera.rotation);
     let mut pixels = vec![0u8; out_width * out_height * 3];
-    for y in 0..height {
-        for x in 0..width {
-            let at = y * width + x;
-            let [r, g, b] = [
-                rgb[0].data[at] * wr,
-                rgb[1].data[at] * wg,
-                rgb[2].data[at] * wb,
-            ]
-            .map(|value| lift(value * scale, digital));
-            let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
-                [TONE_RANGE; 3]
-            } else {
-                [
-                    m[0] * r + m[1] * g + m[2] * b,
-                    m[3] * r + m[4] * g + m[5] * b,
-                    m[6] * r + m[7] * g + m[8] * b,
-                ]
-            };
-            // Never mirrored: the preview is, for framing, but a photo keeps
-            // the scene as it is, text readable.
-            let (ox, oy) = place(x, y, width, height, camera.rotation, false);
-            let pixel = (oy * out_width + ox) * 3;
-            pixels[pixel..pixel + 3].copy_from_slice(&tone.display(colour));
+    let demosaic = Demosaic::new(&numerator, cell);
+    let bands = pixels.chunks_mut(PHOTO_BAND * out_width * 3).enumerate();
+    each(bands, |(nth, pixels)| {
+        let top = nth * PHOTO_BAND;
+        // The part of the frame that these rows of the photo show.
+        let shown = top..top + pixels.len() / (out_width * 3);
+        let (columns, rows) = shown_in(shown, width, height, camera.rotation);
+        let mut colours = vec![[0f32; 3]; columns.len()];
+        for y in rows {
+            demosaic.row(y, columns.start, &mut colours);
+            for (x, colour) in columns.clone().zip(&colours) {
+                let [r, g, b] = [colour[0] * wr, colour[1] * wg, colour[2] * wb]
+                    .map(|value| lift(value * scale, digital));
+                let colour = if shortest_clipped[y / 2 * cells_x + x / 2] {
+                    [TONE_RANGE; 3]
+                } else {
+                    [
+                        m[0] * r + m[1] * g + m[2] * b,
+                        m[3] * r + m[4] * g + m[5] * b,
+                        m[6] * r + m[7] * g + m[8] * b,
+                    ]
+                };
+                // Never mirrored: the preview is, for framing, but a photo keeps
+                // the scene as it is, text readable.
+                let (ox, oy) = place(x, y, width, height, camera.rotation, false);
+                let pixel = ((oy - top) * out_width + ox) * 3;
+                pixels[pixel..pixel + 3].copy_from_slice(&tone.display(colour));
+            }
         }
-    }
-    drop(rgb);
+    });
+    drop(numerator);
     let (pixels, out_width, out_height) = crop(pixels, out_width, out_height, zoom);
     let (pixels, out_width, out_height) = match size {
         Some(size) => fit(pixels, out_width, out_height, size),
@@ -709,13 +871,29 @@ pub fn develop(
         .map_err(std::io::Error::other)?;
     file.flush()?;
     eprintln!(
-        "braun: {} photo ({out_width}x{out_height}) from {} frames: merged {:.1} s, done {:.1} s",
+        "braun: {} photo ({out_width}x{out_height}) from {} frames: merged {:.2} s, done {:.2} s",
         camera.name,
         frames,
         merged.as_secs_f32(),
         started.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+/// The columns and rows of a `width` x `height` frame that the rows `shown` of
+/// it lie in once it is turned `rotation` degrees clockwise.
+fn shown_in(
+    shown: Range<usize>,
+    width: usize,
+    height: usize,
+    rotation: u32,
+) -> (Range<usize>, Range<usize>) {
+    match rotation {
+        90 => (shown, 0..height),
+        180 => (0..width, height - shown.end..height - shown.start),
+        270 => (width - shown.end..width - shown.start, 0..height),
+        _ => (0..width, shown),
+    }
 }
 
 /// The middle `1 / zoom` of an RGB image, as the preview showed it.
@@ -759,6 +937,7 @@ fn fit(image: Vec<u8>, width: usize, height: usize, size: (u32, u32)) -> (Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bands::tests::THREADS;
     use crate::camera::tests::camera;
 
     /// An RGB image whose red is the column and green the row.
@@ -832,6 +1011,104 @@ mod tests {
             let reference = plane(W, H, |x, y| noise(seed, x, y));
             let frame = plane(W, H, |x, y| noise(seed + 100, x, y));
             assert_eq!(align(&pyramid(reference, 5), &pyramid(frame, 5)), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_row_is_moved_as_each_of_its_samples_is() {
+        let row: Vec<u16> = (0..40).collect();
+        let outside: [fn(isize, usize) -> usize; 2] = [fold, held_to];
+        for outside in outside {
+            for by in -50..=50 {
+                let mut laid = vec![0; row.len()];
+                moved(&row, by, outside, &mut laid);
+                for (x, &got) in laid.iter().enumerate() {
+                    assert_eq!(
+                        got,
+                        row[outside(x as isize + by as isize, row.len())],
+                        "{x} {by}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_logarithms_taken_once_are_the_same() {
+        for (black, exposure) in [
+            (64.0f32, 2.0f32),
+            (63.7, 1234.5),
+            (0.0, 0.0625),
+            (256.0, 9e4),
+        ] {
+            let greens = plane(91, 90, |x, y| ((y * 91 + x) as f32) * 0.5 - black);
+            let logs = guide(&greens, exposure, black);
+            for (&green, &log) in greens.data.iter().zip(&logs.data) {
+                assert_eq!(log, (1.0 + green.max(0.0) / exposure * 1e4).ln());
+            }
+        }
+    }
+
+    /// Whatever cores there are, a photo is the same to the last bit.
+    #[test]
+    fn a_photo_does_not_depend_on_the_threads() {
+        // Not a whole number of bands or tiles.
+        let camera = camera(214, 150);
+        let merged = [1, 2, 7].map(|threads| {
+            THREADS.set(Some(threads));
+            let frames = burst(&camera, |frame, x, y| match x / 32 {
+                at if at == frame / 3 => 700.0,
+                _ => wall(x + 2 * (frame % 3), y),
+            });
+            let merged = merge(frames, &camera, 214 * 2, [1.9, 1.0, 1.6]);
+            let bits = merged.light.data.iter().chain(&merged.weights);
+            bits.map(|value| value.to_bits()).collect::<Vec<_>>()
+        });
+        THREADS.set(None);
+        assert!(merged[0] == merged[1] && merged[0] == merged[2]);
+    }
+
+    #[test]
+    fn colours_are_the_same_in_pieces_and_right_at_the_edges() {
+        let cell = camera(W as u32, H as u32).bayer.cell();
+        // Light of one colour is that colour everywhere, up to the edges.
+        let colour = [0.75f32, 0.5, 0.25];
+        let mut channel = [[1; 2]; 2];
+        channel[cell[0].1][cell[0].0] = 0;
+        channel[cell[3].1][cell[3].0] = 2;
+        let flat = plane(20, 12, |x, y| colour[channel[y % 2][x % 2]]);
+        let mut row = vec![[0.0; 3]; 20];
+        for y in 0..12 {
+            Demosaic::new(&flat, cell).row(y, 0, &mut row);
+            assert!(row.iter().all(|&got| got == colour), "{y}: {row:?}");
+        }
+        let mosaic = plane(20, 12, |x, y| noise(5, x, y));
+        let demosaic = Demosaic::new(&mosaic, cell);
+        for y in 0..12 {
+            demosaic.row(y, 0, &mut row);
+            for (left, right) in [(0, 1), (1, 3), (2, 18), (5, 9), (17, 20), (19, 20)] {
+                let mut piece = vec![[0.0; 3]; right - left];
+                demosaic.row(y, left, &mut piece);
+                assert_eq!(piece, row[left..right]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_band_of_the_photo_shows_its_part_of_the_frame() {
+        for rotation in [0, 90, 180, 270] {
+            let (width, height) = turned(30, 20, rotation);
+            let mut seen = vec![0; width * height];
+            for top in (0..height).step_by(8) {
+                let shown = top..(top + 8).min(height);
+                let (columns, rows) = shown_in(shown.clone(), 30, 20, rotation);
+                for (x, y) in rows.flat_map(|y| columns.clone().map(move |x| (x, y))) {
+                    let (ox, oy) = place(x, y, 30, 20, rotation, false);
+                    assert!(shown.contains(&oy));
+                    seen[oy * width + ox] += 1;
+                }
+            }
+            assert!(seen.iter().all(|&times| times == 1), "{rotation}");
         }
     }
 
@@ -1026,5 +1303,87 @@ mod tests {
         let photo = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(photo.starts_with(&[0xff, 0xd8]) && photo.len() > 10_000);
+    }
+
+    /// Not a test but a measurement: a photo at a phone's full size, handheld,
+    /// with something moving and lights that clip.
+    /// `cargo test --release -- --ignored --nocapture how_long`, with a folder
+    /// in `BRAUN_PHOTOS` to keep the photos in and the threads to use in
+    /// `BRAUN_THREADS`: the photos have to stay the same,
+    /// byte for byte, when only the speed changes.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_photo_takes() {
+        let folder = std::env::var_os("BRAUN_PHOTOS").map(std::path::PathBuf::from);
+        let threads = std::env::var("BRAUN_THREADS").ok();
+        THREADS.set(threads.and_then(|threads| threads.parse().ok()));
+        let shoot = |name: &str, camera: &Camera, zoom: f32, size, times: usize| {
+            let light = |frame: usize, x: usize, y: usize| {
+                let (x, y) = (x + 2 * (frame % 5), y + 4 * (frame / 3));
+                match (x / 64, y / 64) {
+                    (3, 2) => 3000.0,
+                    (from, 4) if from == 2 + frame / 4 => 500.0,
+                    _ => wall(x, y),
+                }
+            };
+            let groups = burst(camera, light);
+            let copy = |groups: &[Group]| {
+                let copied = groups.iter().map(|group| Group {
+                    exposure: group.exposure,
+                    frames: group.frames.clone(),
+                });
+                copied.collect::<Vec<_>>()
+            };
+            let stride = camera.width as usize * 2;
+            // Rounding shows here first.
+            let merged = merge(copy(&groups), camera, stride, [1.9, 1.0, 1.6]);
+            let bits = merged.light.data.iter().chain(&merged.weights);
+            let sum = bits.fold(0u64, |sum, value| {
+                (sum ^ value.to_bits() as u64)
+                    .wrapping_mul(0x100_0000_01b3)
+                    .rotate_left(5)
+            });
+            eprintln!("{name}: {sum:016x}");
+            for _ in 0..times {
+                let path = folder
+                    .as_ref()
+                    .map(|folder| folder.join(format!("{name}.jpg")));
+                let path = path.unwrap_or_else(|| "/dev/null".into());
+                let rendering = Rendering {
+                    wb: [1.9, 1.0, 1.6],
+                    ..Rendering::neutral(&camera.colour)
+                };
+                let file = File::create(path).unwrap();
+                develop(
+                    copy(&groups),
+                    camera,
+                    stride,
+                    1.0,
+                    1.7,
+                    zoom,
+                    size,
+                    &rendering,
+                    file,
+                )
+                .unwrap();
+            }
+        };
+        for rotation in [0, 90, 180, 270] {
+            let mut camera = camera(W as u32, H as u32);
+            camera.rotation = rotation;
+            shoot(&format!("small-{rotation}"), &camera, 1.0, None, 1);
+            shoot(
+                &format!("part-{rotation}"),
+                &camera,
+                1.7,
+                Some((320, 200)),
+                1,
+            );
+        }
+        // Not a whole number of tiles, blocks or bands.
+        shoot("odd", &camera(650, 486), 1.0, None, 1);
+        let mut camera = camera(4080, 3072);
+        camera.rotation = 90;
+        shoot("whole", &camera, 1.0, None, 3);
     }
 }
