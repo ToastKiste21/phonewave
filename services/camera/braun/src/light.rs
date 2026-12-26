@@ -555,8 +555,10 @@ impl Light {
 }
 
 /// Whether a scene metered as `exposure`, `stops` of it the user's, is dark.
+/// A camera with little gain never gets to `DARK`: for it, dark is where it
+/// can do no more.
 fn dark(exposure: Exposure, stops: f32, camera: &Camera) -> bool {
-    exposure.total(camera) / stops.exp2() > DARK
+    exposure.total(camera) / stops.exp2() > DARK || exposure.spent(camera)
 }
 
 /// Puts the lamp back if a braun before this one could not.
@@ -892,6 +894,26 @@ mod tests {
             assert_eq!(phone.level(), if flash { 7 } else { 0 });
             light.taken();
             assert_eq!(phone.level(), 0);
+        }
+    }
+
+    /// All the light such a camera can make of a scene is less than `DARK`.
+    #[test]
+    fn a_camera_with_little_gain_flashes_in_the_dark_too() {
+        let phone = Phone::new("gainless", 0);
+        let mut unknown = camera(320, 240);
+        unknown.gain = None;
+        let mut little = camera(320, 240);
+        little.max_gain = 4.0;
+        for (camera, stops) in [(unknown, 0.0f32), (little, 2.0)] {
+            let rendering = Rendering::neutral(&camera.colour);
+            let most = Exposure::of(f32::MAX, &camera);
+            assert!(most.total(&camera) / stops.exp2() < DARK);
+            let mut light = Light::new(Some(phone.lamp()));
+            light.ask(LIGHT_AUTO);
+            let bright = Exposure::of(5e4, &camera);
+            assert!(light.photo(bright, stops, &rendering, &camera).is_none());
+            assert!(light.photo(most, stops, &rendering, &camera).is_some());
         }
     }
 

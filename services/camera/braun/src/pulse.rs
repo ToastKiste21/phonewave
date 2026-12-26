@@ -82,9 +82,9 @@ impl Plan {
     /// For a scene metered as `dark` without the lamp and as `lit` with it.
     pub fn new(dark: Exposure, lit: Exposure, camera: &Camera) -> Self {
         // A meter at its end says only that there is less light still.
-        let end = 0.9 * Exposure::of(f32::MAX, camera).total(camera);
+        let spent = dark.spent(camera) || lit.spent(camera);
         let (dark, lit) = (dark.total(camera), lit.total(camera));
-        let share = if dark >= end || lit >= end {
+        let share = if spent {
             1.0
         } else {
             (1.0 - lit / dark).clamp(0.0, 1.0)

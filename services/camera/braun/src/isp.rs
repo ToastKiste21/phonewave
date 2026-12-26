@@ -87,6 +87,12 @@ impl Exposure {
         self.lines as f32 * camera.line_us * self.gain
     }
 
+    /// Whether this is about all `camera` can do: then the scene may be
+    /// darker than it says.
+    pub fn spent(&self, camera: &Camera) -> bool {
+        self.total(camera) >= 0.9 * Self::of(f32::MAX, camera).total(camera)
+    }
+
     /// The time that suits `total` microseconds x gain (`time_for`), then
     /// analogue gain, then digital gain.
     pub fn of(total: f32, camera: &Camera) -> Self {
