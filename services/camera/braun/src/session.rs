@@ -255,6 +255,8 @@ impl Session {
                 }
                 Request::Close
                 | Request::Focus(..)
+                | Request::Exposure(_)
+                | Request::Light(_)
                 | Request::Release(_)
                 | Request::Record(None)
                 | Request::ReleaseVideo(_) => {}
@@ -342,6 +344,7 @@ impl Session {
                     Request::Open(_) => {}
                     Request::Close => return Ok(Stop::Close),
                     Request::Zoom(zoom) => self.zoom = zoom,
+                    Request::Exposure(_) | Request::Light(_) => {}
                     Request::Focus(x, y) => {
                         if let Some(focus) = &mut focus {
                             device.focus(focus.aim(x, y)).map_err(failed)?;

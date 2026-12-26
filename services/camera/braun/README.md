@@ -180,7 +180,7 @@ root, the `video` group, and the user of an active local session.
 
 | Member | Type | Meaning |
 |---|---|---|
-| `Cameras` | `aa{sv}` | Each camera: `id`, `name`, `facing` (`front`, `back`, `external`), `role` (empty when the device does not say), `zoom` (only when the device says; 1 for the main camera), `width` and `height` upright, `lens` (it can focus), `tuned` (it has a calibration), `video` (it can record) |
+| `Cameras` | `aa{sv}` | Each camera: `id`, `name`, `facing` (`front`, `back`, `external`), `role` (empty when the device does not say), `zoom` (only when the device says; 1 for the main camera), `width` and `height` upright, `lens` (it can focus), `tuned` (it has a calibration), `video` (it can record), `light` (it has a lamp) |
 | `Connect()` | `h` | A session socket of the caller's own |
 
 A session is a `SOCK_SEQPACKET` socket, one message a packet,
@@ -191,13 +191,15 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 |---|---|
 | `Open(id)` | Open camera `id` and stream it |
 | `Close` | Close the camera |
-| `Focus(x, y)` | Focus on this point of the preview, 0 to 1 across and down |
+| `Focus(x, y)` | Focus on this point of the preview, 0 to 1 across and down, and meter the light there |
 | `Zoom(zoom)` | Crop the middle `1 / zoom` of the frame |
 | `Shoot(shot)` with a file, or a file, a raw file and a notes file | Take photo `shot` into the file |
 | `Shoot(shot)` with `width` and `height` after the shot, and a file | Take photo `shot` into the file at that size: the middle of the frame at its aspect ratio, scaled |
 | `Release(slot)` | The preview in `slot` is read |
 | `Record(width, height)` | Send every frame as video too, at this size as the sensor lies; `Record(0, 0)` stops |
 | `ReleaseVideo(slot)` | The video frame in `slot` is read |
+| `Exposure(stops)` | Expose this much more or less than metered, -2 to 2 stops; each camera opens at 0 |
+| `Light(light)` | The lamp: 0 off, 1 on, 2 a flash for each photo; each camera opens with it off |
 
 | Reply | Meaning |
 |---|---|

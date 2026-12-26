@@ -13,7 +13,9 @@ pub enum Request {
     /// Open camera `id`, closing the one open.
     Open(String),
     Close,
-    /// Focus on this point of the preview, 0 to 1 across and down.
+    /// Focus on this point of the preview, 0 to 1 across and down, and meter
+    /// the light there, until the preview shows something else. A camera
+    /// without a `lens` meters only.
     Focus(f32, f32),
     /// Crop the middle `1 / zoom` of the frame, in the preview, its
     /// metering and the photos.
@@ -32,7 +34,22 @@ pub enum Request {
     Record(Option<(u32, u32)>),
     /// The client has read the video frame in this slot.
     ReleaseVideo(u32),
+    /// Exposure compensation in stops, `-EXPOSURE_MOST` to `EXPOSURE_MOST`,
+    /// on top of what is metered. Each camera opens at 0. A braun that does
+    /// not know it leaves the exposure as it is.
+    Exposure(f32),
+    /// The lamp beside the camera: `LIGHT_OFF`, `LIGHT_ON` until told
+    /// otherwise, or `LIGHT_FLASH` for each photo only. Each camera opens
+    /// with it off, and it goes off with the camera. Only cameras that say
+    /// `light` have one.
+    Light(u8),
 }
+
+/// The most stops of exposure compensation, either way.
+pub const EXPOSURE_MOST: f32 = 2.0;
+pub const LIGHT_OFF: u8 = 0;
+pub const LIGHT_ON: u8 = 1;
+pub const LIGHT_FLASH: u8 = 2;
 
 /// What braun says.
 #[derive(Clone, Debug, PartialEq)]
@@ -145,6 +162,11 @@ impl Request {
                 out.push(8);
                 out.extend_from_slice(&slot.to_le_bytes());
             }
+            Request::Exposure(stops) => {
+                out.push(9);
+                out.extend_from_slice(&stops.to_le_bytes());
+            }
+            Request::Light(light) => out.extend_from_slice(&[10, *light]),
         }
         out
     }
@@ -171,6 +193,8 @@ impl Request {
                 Request::Record((size != (0, 0)).then_some(size))
             }
             8 => Request::ReleaseVideo(reader.u32()?),
+            9 => Request::Exposure(reader.f32()?),
+            10 => Request::Light(reader.take::<1>()?[0]),
             _ => return None,
         })
     }
@@ -522,7 +546,7 @@ impl Drop for Shared {
 mod tests {
     use std::os::fd::AsFd;
 
-    use super::{Reply, Request, Shared, pair, recv, send};
+    use super::{LIGHT_FLASH, Reply, Request, Shared, pair, recv, send};
 
     #[test]
     fn messages_round_trip() {
@@ -537,6 +561,8 @@ mod tests {
             Request::Record(Some((1280, 720))),
             Request::Record(None),
             Request::ReleaseVideo(3),
+            Request::Exposure(-1.5),
+            Request::Light(LIGHT_FLASH),
         ] {
             assert_eq!(Request::decode(&request.encode()), Some(request));
         }
@@ -572,6 +598,18 @@ mod tests {
         ] {
             assert_eq!(Reply::decode(&reply.encode()), Some(reply));
         }
+    }
+
+    /// The numbers are the contract with clients built from another braun.
+    #[test]
+    fn exposure_and_light_come_after_what_there_was() {
+        assert_eq!(Request::ReleaseVideo(3).encode()[0], 8);
+        assert_eq!(Request::Exposure(1.0).encode(), [9, 0, 0, 0x80, 0x3f]);
+        assert_eq!(Request::Light(LIGHT_FLASH).encode(), [10, 2]);
+        assert_eq!(Request::decode(&[9, 0, 0]), None);
+        assert_eq!(Request::decode(&[10]), None);
+        // What a braun does not know it passes over.
+        assert_eq!(Request::decode(&[11, 0]), None);
     }
 
     #[test]

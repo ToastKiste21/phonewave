@@ -29,6 +29,8 @@ pub struct Info {
     pub tuned: bool,
     /// braun can send its frames as video (`Request::Record`).
     pub video: bool,
+    /// It has a lamp (`Request::Light`).
+    pub light: bool,
 }
 
 fn proxy() -> zbus::Result<zbus::blocking::Proxy<'static>> {
@@ -74,6 +76,7 @@ pub fn cameras() -> zbus::Result<Vec<Info>> {
                 lens: flag("lens"),
                 tuned: flag("tuned"),
                 video: flag("video"),
+                light: flag("light"),
             }
         })
         .collect())
