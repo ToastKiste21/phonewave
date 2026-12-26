@@ -20,6 +20,12 @@ const HIGHLIGHT: f32 = 0.9;
 /// this factor a step, and not at all within the dead band.
 const AE_STEP: f32 = 1.6;
 const AE_DEAD_BAND: f32 = 1.08;
+/// Mains lamps at 50 Hz flicker every so many microseconds: a longer exposure
+/// is a multiple of it, or the picture has bands. A shorter one cannot help it.
+const FLICKER: f32 = 10_000.0;
+/// Up to so many times `FLICKER`, the analogue gain that is spent before the
+/// time grows further: gain this low hardly shows, a moving hand does.
+const GAIN_FIRST: [(f32, f32); 3] = [(1.0, 4.0), (2.0, 8.0), (3.0, f32::MAX)];
 /// White balance zones.
 pub const ZONES_X: usize = 16;
 pub const ZONES_Y: usize = 12;
@@ -73,14 +79,19 @@ impl Exposure {
         self.lines as f32 * camera.line_us * self.gain
     }
 
-    /// The longest time first, then analogue gain, then digital gain, for
-    /// `total` microseconds x gain.
+    /// The time that suits `total` microseconds x gain (`time_for`), then
+    /// analogue gain, then digital gain.
     pub fn of(total: f32, camera: &Camera) -> Self {
-        let longest = camera.max_lines as f32 * camera.line_us;
-        let time = total.clamp(camera.min_lines as f32 * camera.line_us, longest);
         let step = camera.line_step;
-        let lines = ((time / camera.line_us) as u32 / step * step)
-            .clamp(camera.min_lines, camera.max_lines);
+        let lines = Self::time_for(total, camera) / camera.line_us;
+        // A line less is made up by gain; a multiple of the flicker is kept
+        // as closely as lines allow.
+        let lines = if total > FLICKER {
+            (lines / step as f32).round() as u32 * step
+        } else {
+            lines as u32 / step * step
+        }
+        .clamp(camera.min_lines, camera.max_lines);
         let gain = (total / (lines as f32 * camera.line_us)).clamp(1.0, camera.max_gain);
         // The gain the sensor will really apply.
         let gain = camera.applied_gain(gain);
@@ -90,6 +101,38 @@ impl Exposure {
             gain,
             digital,
         }
+    }
+
+    /// Microseconds to expose for `total` microseconds x gain: as short as
+    /// little gain allows, in multiples of `FLICKER`, and the longest there
+    /// is once those and all gain are spent, for what light there is.
+    fn time_for(total: f32, camera: &Camera) -> f32 {
+        let longest = camera.max_lines as f32 * camera.line_us;
+        if total <= FLICKER {
+            return total.min(longest);
+        }
+        let most = if camera.gain.is_some() {
+            camera.max_gain
+        } else {
+            1.0
+        };
+        let mut time = longest.min(FLICKER);
+        for (index, (times, gain)) in GAIN_FIRST.into_iter().enumerate() {
+            let multiple = times * FLICKER;
+            if multiple > longest || multiple > total {
+                break;
+            }
+            time = multiple;
+            // The last multiple takes all the gain.
+            let gain = match GAIN_FIRST.get(index + 1) {
+                Some((times, _)) if times * FLICKER <= longest => gain.min(most),
+                _ => most,
+            };
+            if total <= time * gain {
+                return time;
+            }
+        }
+        if longest <= total { longest } else { time }
     }
 }
 
@@ -901,7 +944,10 @@ pub fn ccm_at(colour: &Colour, ct: f32) -> [f32; 9] {
 
 #[cfg(test)]
 mod tests {
-    use super::{TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve};
+    use super::{
+        Exposure, FLICKER, TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve,
+    };
+    use crate::camera::tests::camera;
 
     #[test]
     fn curve_goes_through_its_points() {
@@ -960,5 +1006,71 @@ mod tests {
         assert!((lift(0.01, 6.0) / 0.06 - 1.0).abs() < 0.06);
         assert!((lift(1.0, 6.0) - 1.0).abs() < 1e-6);
         assert_eq!(lift(0.3, 1.0), 0.3);
+    }
+
+    /// Brighter by a little at a time: what the sensor collects follows
+    /// without a step, and no time makes bands under a lamp unless all gain
+    /// is spent.
+    #[test]
+    fn exposure_grows_evenly_in_times_that_suit_lamps() {
+        let mut camera = camera(4080, 3072);
+        for (line_us, max_lines, line_step) in [
+            (10.525, 3146, 1),
+            (6.3, 5200, 2),
+            (15.0, 1700, 1),
+            (9.0, 900, 1),
+        ] {
+            (camera.line_us, camera.max_lines, camera.line_step) = (line_us, max_lines, line_step);
+            let longest = max_lines as f32 * line_us;
+            let line = line_us * line_step as f32;
+            // More than all gain at the last multiple gives.
+            let spent = (longest / FLICKER).floor() * FLICKER * camera.max_gain;
+            let mut total = 20.0 * line;
+            let mut last = 0.0;
+            while total < longest * camera.max_gain * 4.0 {
+                let exposure = Exposure::of(total, &camera);
+                let time = exposure.lines as f32 * line_us;
+                let got = exposure.total(&camera);
+                assert!((got / total - 1.0).abs() < 0.03, "{total}: {exposure:?}");
+                assert!(got >= last * 0.97, "{total}: {exposure:?}");
+                last = got;
+                let multiple = (time / FLICKER).round().max(1.0) * FLICKER;
+                assert!(
+                    time < FLICKER
+                        || (time - multiple).abs() <= line
+                        || total > spent * 0.98,
+                    "{total}: {exposure:?}"
+                );
+                total *= 1.01;
+            }
+            // In the dark every line counts.
+            assert_eq!(Exposure::of(1e9, &camera).lines, max_lines);
+        }
+    }
+
+    #[test]
+    fn a_room_is_exposed_shorter_than_the_frame_allows() {
+        let camera = camera(4080, 3072);
+        let time = |total| Exposure::of(total, &camera).lines as f32 * camera.line_us / 1000.0;
+        for (total, wanted) in [
+            (5_000.0, 5.0),
+            (35_000.0, 10.0),
+            (45_000.0, 20.0),
+            (155_000.0, 20.0),
+            (165_000.0, 30.0),
+            (470_000.0, 30.0),
+        ] {
+            assert!((time(total) - wanted).abs() < 0.02, "{total}: {}", time(total));
+        }
+    }
+
+    /// Nothing says how to set the gain: time is all there is.
+    #[test]
+    fn without_gain_time_does_it() {
+        let mut camera = camera(4080, 3072);
+        (camera.gain, camera.gain_codes) = (None, 0..=0);
+        let exposure = Exposure::of(25_000.0, &camera);
+        assert!((exposure.lines as f32 * camera.line_us - 20_000.0).abs() < 11.0);
+        assert!((exposure.digital - 1.25).abs() < 0.01);
     }
 }

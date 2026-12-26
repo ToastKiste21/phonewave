@@ -86,9 +86,12 @@ with the look, and the tone. The same pass gathers the statistics:
 - **Auto exposure:** meters the mean linear luminance at 18% grey, and lets
   at most 4% of the frame sit above 90% of full scale. It moves by the
   square root of what it asks, at most 1.6x a step, with an 8% dead band,
-  every 3 frames. Longest time first (33 ms), then analogue gain, up to the
-  camera's most, then digital gain, up to 8x. Digital gain lifts shadows
-  and mid tones and leaves the sensor's clipping where it is.
+  every 3 frames. Up to 10 ms the time grows alone, then analogue gain to 4x;
+  20 ms go to 8x, 30 ms to the camera's most, and the longest time (33 ms)
+  comes last, then digital gain, up to 8x. So a hand or a child in a room
+  blurs less, and times that are multiples of 10 ms show no bands under lamps
+  on 50 Hz mains. Digital gain lifts shadows and mid tones and leaves the
+  sensor's clipping where it is.
 - **White balance:** a 16x12 grid of zones of unclipped colour sums. Only
   zones within 0.06 of the calibration's locus count, and their grey is
   projected onto the locus. That gives the light's colour temperature. A

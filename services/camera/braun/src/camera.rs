@@ -603,8 +603,50 @@ pub fn turned(width: usize, height: usize, rotation: u32) -> (usize, usize) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{GainModel, clockwise};
+pub(crate) mod tests {
+    use super::{Bayer, Camera, Colour, Facing, GainModel, Pipeline, clockwise};
+
+    /// Opal's main camera, or one of its kind at another size.
+    pub(crate) fn camera(width: u32, height: u32) -> Camera {
+        Camera {
+            id: "test".into(),
+            model: "test".into(),
+            name: "TEST".into(),
+            entity: String::new(),
+            media: Default::default(),
+            phy: String::new(),
+            pipeline: Pipeline::MtkSeninf {
+                camsv: String::new(),
+                video: String::new(),
+            },
+            facing: Facing::Back,
+            role: None,
+            zoom: None,
+            width,
+            height,
+            bayer: Bayer::Grbg,
+            black: 64.0,
+            clip: 1000.0,
+            line_us: 10.525,
+            min_lines: 1,
+            max_lines: 3146,
+            line_step: 1,
+            gain: Some(GainModel {
+                m0: 1.0,
+                c0: 0.0,
+                m1: 0.0,
+                c1: 32.0,
+            }),
+            gain_codes: 32..=2048,
+            max_gain: 16.0,
+            rotation: 90,
+            mirror: false,
+            lens: None,
+            colour: Colour::untuned(),
+            tuned: false,
+            notes: Vec::new(),
+        }
+    }
 
     #[test]
     fn gain_models() {
