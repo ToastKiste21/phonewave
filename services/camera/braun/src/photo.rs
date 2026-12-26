@@ -596,6 +596,14 @@ fn merge(groups: Vec<Group>, camera: &Camera, stride: usize, wb: [f32; 3]) -> Me
     }
 }
 
+/// Bytes a burst of `frames` frames and its development take at most, a
+/// little rounded up: the frames at `stride` bytes a row, and beside them the
+/// mosaics and what frames are aligned and compared on.
+pub fn memory(camera: &Camera, stride: usize, frames: usize) -> u64 {
+    let (width, height) = (camera.width as u64, camera.height as u64);
+    frames as u64 * stride as u64 * height + 16 * width * height
+}
+
 /// Develops the burst into a JPEG written to `out`. `rendering` is the white
 /// balance and matrix of the preview when the shutter was pressed, `base`
 /// its exposure on the sensor (microseconds x analogue gain) and `digital`

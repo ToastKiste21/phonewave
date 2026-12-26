@@ -5,13 +5,16 @@
 //! One camera streams at a time. The session that opens one last takes it:
 //! the one streaming hears `Failed(0, ..)` and closes.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::camera::{self, Camera};
+use crate::darkroom::{self, Darkroom, Place};
 use crate::device::Device;
 use crate::focus::{Focus, View};
 use crate::gpu::{Gpu, GpuSession};
@@ -29,6 +32,9 @@ const AE_EVERY: usize = 3;
 const BRACKET: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
 /// Frames a photo waits for the focus at most: under two seconds.
 const SHOT_WAITS: usize = 50;
+/// The longest a camera stays open for the photos asked for before the
+/// client closed it.
+const LAST_PHOTOS: Duration = Duration::from_secs(15);
 /// Preview slots: one being written, one with the client, one spare.
 const SLOTS: usize = 3;
 /// Video slots: a fifth of a second for a client that is held up.
@@ -41,6 +47,8 @@ static WANTED: AtomicU64 = AtomicU64::new(0);
 static SESSIONS: AtomicU64 = AtomicU64::new(1);
 /// The cameras last found.
 static FOUND: Mutex<Option<Arc<Vec<Arc<Camera>>>>> = Mutex::new(None);
+/// Where all sessions' photos are developed.
+static DARKROOM: Darkroom = Darkroom::new();
 /// Shared Vulkan compute context, initialized once on first camera open.
 static GPU: OnceLock<Option<Arc<Gpu>>> = OnceLock::new();
 /// Say what each focus search found (BRAUN_LOG_FOCUS=1).
@@ -224,10 +232,15 @@ struct Recording {
 /// A photo asked for: its number, its size and the files it goes to.
 type Shot = (u32, Option<(u32, u32)>, Vec<OwnedFd>);
 
-/// Photos waiting for the focus. The client hears of those that are not taken.
+/// Photos waiting for memory and for the focus. The client hears of those that are not taken.
 struct Waiting {
     socket: Arc<OwnedFd>,
-    shots: Vec<Shot>,
+    shots: VecDeque<Shot>,
+    /// The first one's place in the darkroom. Until it has one it is not
+    /// taken, and the shutter of a client that waits for `Captured` stays
+    /// shut.
+    place: Option<Place<'static>>,
+    /// Frames since then.
     frames: usize,
 }
 
@@ -235,9 +248,34 @@ impl Waiting {
     fn new(socket: Arc<OwnedFd>) -> Self {
         Self {
             socket,
-            shots: Vec::new(),
+            shots: VecDeque::new(),
+            place: None,
             frames: 0,
         }
+    }
+
+    /// Another frame passes. Whether the first photo just got its place, by
+    /// `enter`.
+    fn frame(&mut self, enter: impl FnOnce() -> Option<Place<'static>>) -> bool {
+        if self.shots.is_empty() {
+            return false;
+        }
+        self.frames += 1;
+        if self.place.is_some() {
+            return false;
+        }
+        self.place = enter();
+        self.frames = 0;
+        self.place.is_some()
+    }
+
+    /// The first photo and its place, to be taken now if `sharp`, or once it
+    /// has waited long enough.
+    fn due(&mut self, sharp: bool) -> Option<(Shot, Place<'static>)> {
+        if self.place.is_none() || !(sharp || self.frames > SHOT_WAITS) {
+            return None;
+        }
+        self.shots.pop_front().zip(self.place.take())
     }
 }
 
@@ -378,24 +416,42 @@ impl Session {
         let mut since_exposure = 0;
         let mut sequence = 0u64;
         let mut recording: Option<Recording> = None;
+        // The client is done with the camera, but not yet its photos.
+        let mut leaving: Option<(Stop, Instant)> = None;
+        let memory = photo::memory(
+            &camera,
+            device.stride(),
+            BRACKET.iter().map(|group| group.1).sum(),
+        );
         loop {
-            if WANTED.load(Ordering::SeqCst) != self.id {
+            let taken = WANTED.load(Ordering::SeqCst) != self.id;
+            if let Some((stop, until)) = leaving.take() {
+                if waiting.shots.is_empty() || taken || Instant::now() > until {
+                    return Ok(stop);
+                }
+                leaving = Some((stop, until));
+            }
+            if taken {
                 tell(
                     &self.socket,
                     &Reply::Failed(0, "another app took the camera".into()),
                 );
                 return Ok(Stop::Close);
             }
-            loop {
+            while leaving.is_none() {
                 let (request, fds) = match self.next(false) {
                     Ok(Some(next)) => next,
                     Ok(None) => break,
                     Err(()) => return Ok(Stop::Gone),
                 };
                 match request {
-                    Request::Open(next) if next != id => return Ok(Stop::Open(next)),
+                    Request::Open(next) if next != id => {
+                        leaving = Some((Stop::Open(next), Instant::now() + LAST_PHOTOS));
+                    }
                     Request::Open(_) => {}
-                    Request::Close => return Ok(Stop::Close),
+                    Request::Close => {
+                        leaving = Some((Stop::Close, Instant::now() + LAST_PHOTOS));
+                    }
                     Request::Zoom(zoom) => self.zoom = zoom,
                     Request::Exposure(stops) => aim.correct(stops),
                     Request::Light(_) => {}
@@ -434,24 +490,26 @@ impl Session {
                         &self.socket,
                         &Reply::Failed(shot, "a video is being recorded".into()),
                     ),
-                    Request::Shoot(shot, size) => {
-                        // Sharp first, if the picture has changed.
-                        if let Some(at) = focus.as_mut().and_then(Focus::hurry) {
-                            device.focus(at).map_err(failed)?;
-                        }
-                        waiting.shots.push((shot, size, fds));
-                    }
+                    Request::Shoot(shot, size) => waiting.shots.push_back((shot, size, fds)),
                 }
             }
+            if leaving.is_some() && waiting.shots.is_empty() {
+                continue;
+            }
 
-            waiting.frames += 1;
-            if waiting.shots.is_empty() {
-                waiting.frames = 0;
-            } else if !focus.as_ref().is_some_and(Focus::searching) || waiting.frames > SHOT_WAITS {
-                for (shot, size, fds) in std::mem::take(&mut waiting.shots) {
-                    self.shoot(shot, size, fds, &mut device, exposure, &rendering)
-                        .map_err(failed)?;
-                }
+            let entered = waiting.frame(|| DARKROOM.enter(memory, darkroom::free));
+            // Sharp first, if the picture has changed. The phone may be on
+            // its way into the pocket once the client is leaving.
+            if entered
+                && leaving.is_none()
+                && let Some(at) = focus.as_mut().and_then(Focus::hurry)
+            {
+                device.focus(at).map_err(failed)?;
+            }
+            let sharp = leaving.is_some() || !focus.as_ref().is_some_and(Focus::searching);
+            if let Some((shot, place)) = waiting.due(sharp) {
+                self.shoot(shot, place, &mut device, exposure, &rendering)
+                    .map_err(failed)?;
                 // Back to the preview's exposure.
                 device
                     .expose(exposure.lines, exposure.gain)
@@ -538,6 +596,9 @@ impl Session {
                     eprintln!("braun: {}: focus {found}", camera.id);
                 }
             }
+            if leaving.is_some() {
+                continue;
+            }
             // A client still reading every slot misses this frame.
             if let Some(slot) = held.iter().position(|held| !held)
                 && shared.write(slot * slot_bytes, bgra)
@@ -619,12 +680,12 @@ impl Session {
     }
 
     /// Takes photo `shot`: keeps the raw frame if asked, takes the burst,
-    /// and develops it on a thread of its own into the client's file.
+    /// and develops it on a thread of its own into the client's file. Its
+    /// `place` in the darkroom is free once that is done.
     fn shoot(
         &self,
-        shot: u32,
-        size: Option<(u32, u32)>,
-        fds: Vec<OwnedFd>,
+        (shot, size, fds): Shot,
+        place: Place<'static>,
         device: &mut Device,
         exposure: Exposure,
         rendering: &Rendering,
@@ -649,6 +710,7 @@ impl Session {
         let base = exposure.on_sensor(&camera);
         let zoom = self.zoom;
         std::thread::spawn(move || {
+            let _place = place;
             let reply = match photo::develop(
                 groups,
                 &camera,
@@ -728,14 +790,17 @@ fn keep_raw(
 
 #[cfg(test)]
 mod tests {
-    use super::{Aim, Focus, View};
+    use std::sync::Arc;
+
+    use super::{Aim, Darkroom, Focus, SHOT_WAITS, View, Waiting, proto};
+    use crate::proto::Reply;
 
     const SIDE: usize = 160;
 
     /// Runs `aim` on `frames` frames of stripes `wide` pixels wide.
     fn watch(aim: &mut Aim, focus: &mut Option<Focus>, wide: usize, frames: usize) {
         let bgra: Vec<u8> = (0..SIDE * SIDE)
-            .flat_map(|at| [if at % SIDE / wide % 2 == 0 { 60 } else { 120 }; 4])
+            .flat_map(|at| [60 + (at % SIDE / wide % 2) as u8 * 60; 4])
             .collect();
         for _ in 0..frames {
             let view = View {
@@ -763,6 +828,47 @@ mod tests {
             assert_eq!(aim.metering.stops, 1.0);
             assert!(aim.watch.is_none());
         }
+    }
+
+    /// Three photos pressed at once, two of them in development: the third
+    /// waits for its place, not for the focus meanwhile, and is taken then.
+    #[test]
+    fn a_photo_without_a_place_waits_and_is_taken_later() {
+        static ROOM: Darkroom = Darkroom::new();
+        let enter = || ROOM.enter(0, || Some(u64::MAX));
+        let (ours, theirs) = proto::pair().unwrap();
+        let mut waiting = Waiting::new(Arc::new(ours));
+        for shot in 1..=3 {
+            waiting.shots.push_back((shot, None, Vec::new()));
+        }
+        let mut developing = Vec::new();
+        for shot in 1..=2 {
+            assert!(waiting.frame(enter));
+            // Not sharp yet.
+            assert!(waiting.due(false).is_none());
+            assert!(!waiting.frame(enter));
+            let ((taken, ..), place) = waiting.due(true).unwrap();
+            assert_eq!(taken, shot);
+            developing.push(place);
+        }
+        for _ in 0..2 * SHOT_WAITS {
+            assert!(!waiting.frame(enter));
+            assert!(waiting.due(true).is_none());
+        }
+        developing.pop();
+        assert!(waiting.frame(enter));
+        // Its time to get sharp starts only now.
+        for _ in 0..=SHOT_WAITS {
+            assert!(waiting.due(false).is_none());
+            waiting.frame(enter);
+        }
+        assert_eq!(waiting.due(false).unwrap().0.0, 3);
+        // One that cannot be taken is told of.
+        waiting.shots.push_back((4, None, Vec::new()));
+        drop(waiting);
+        use std::os::fd::AsFd;
+        let (bytes, _) = proto::recv(theirs.as_fd(), true).unwrap().unwrap();
+        assert!(matches!(Reply::decode(&bytes), Some(Reply::Failed(4, _))));
     }
 
     #[test]

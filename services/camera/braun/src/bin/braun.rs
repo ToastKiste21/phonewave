@@ -16,6 +16,13 @@ fn main() -> ExitCode {
             }
         }
     }
+    // SAFETY: before any thread; it only sets an allocator parameter.
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        // Raw frames go back to the system once freed. Left to itself, glibc
+        // starts to keep blocks of that size after the first.
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 8 << 20);
+    }
     let _connection = match bus::serve() {
         Ok(connection) => connection,
         Err(error) => {

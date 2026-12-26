@@ -163,6 +163,12 @@ own while the preview goes on:
    The image is turned upright. A front camera's preview is mirrored,
    as a mirror would show it; its photo is not, so text in it reads.
 
+At most two photos are developed at once, and a second only when memory has
+room for it and 300 MB more: a burst of a 12 megapixel camera and its
+development take some 600 MB. A further shot waits: its burst and `Captured`
+come once there is a place. Shots still waiting when the client closes the
+camera are taken first, for up to 15 s, unless another app wants the camera.
+
 Photos are JPEGs at the sensor's full output. A 3072x4096 photo is written
 about 2.5 s after the shutter on the 12R and 1.9 s on the RedMagic 11 Pro.
 

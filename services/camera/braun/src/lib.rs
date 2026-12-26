@@ -13,6 +13,8 @@ pub mod bus;
 #[cfg(feature = "service")]
 pub mod camera;
 #[cfg(feature = "service")]
+mod darkroom;
+#[cfg(feature = "service")]
 pub mod device;
 #[cfg(feature = "service")]
 mod focus;
