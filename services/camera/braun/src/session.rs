@@ -650,7 +650,7 @@ impl Session {
         let zoom = self.zoom;
         std::thread::spawn(move || {
             let reply = match photo::develop(
-                &groups,
+                groups,
                 &camera,
                 stride,
                 base,

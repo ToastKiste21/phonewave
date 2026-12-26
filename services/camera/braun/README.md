@@ -146,8 +146,13 @@ A shot takes a bracketed raw burst around the exposure auto exposure chose:
 That takes about 0.85 s. The burst is then developed on a thread of its
 own while the preview goes on:
 
-1. Frames are aligned to the short group's first frame. The shift is a
+1. Frames are aligned to the first one, the nearest to the shutter, or, when
+   over a quarter of that clipped, to the short group's first. The shift is a
    global one, in whole 2x2 cells, found coarse to fine on log radiance.
+   Then each frame is compared with that reference in tiles of 16x16 cells: a
+   tile that differs by more than its noise and detail explain shows something
+   that moved, and the frame is left out there and around it, so a running
+   child is in the photo once.
 2. Groups are merged on the raw mosaic in radiance, weighted by exposure x
    frames, leaving out cells that clipped. What clips even in the shortest
    group is held white.
