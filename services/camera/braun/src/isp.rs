@@ -1033,7 +1033,8 @@ pub fn ccm_at(colour: &Colour, ct: f32) -> [f32; 9] {
 #[cfg(test)]
 mod tests {
     use super::{
-        Exposure, FLICKER, Metering, Rendering, TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift, tone_curve,
+        Exposure, FLICKER, Metering, Rendering, TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift,
+        tone_curve,
     };
     use crate::camera::{Bayer, place, tests::camera, turned};
 
@@ -1124,9 +1125,7 @@ mod tests {
                 last = got;
                 let multiple = (time / FLICKER).round().max(1.0) * FLICKER;
                 assert!(
-                    time < FLICKER
-                        || (time - multiple).abs() <= line
-                        || total > spent * 0.98,
+                    time < FLICKER || (time - multiple).abs() <= line || total > spent * 0.98,
                     "{total}: {exposure:?}"
                 );
                 total *= 1.01;
@@ -1148,7 +1147,11 @@ mod tests {
             (165_000.0, 30.0),
             (470_000.0, 30.0),
         ] {
-            assert!((time(total) - wanted).abs() < 0.02, "{total}: {}", time(total));
+            assert!(
+                (time(total) - wanted).abs() < 0.02,
+                "{total}: {}",
+                time(total)
+            );
         }
     }
 
@@ -1205,13 +1208,14 @@ mod tests {
     fn a_tap_brings_out_what_was_tapped() {
         let mut camera = camera(320, 240);
         camera.rotation = 0;
-        let total = |spot, stops| {
-            exposed(&camera, Metering { spot, stops }, window).total(&camera)
-        };
+        let total = |spot, stops| exposed(&camera, Metering { spot, stops }, window).total(&camera);
         let whole = total(None, 0.0);
         let dark = total(Some((0.5, 0.8)), 0.0);
         let bright = total(Some((0.5, 0.2)), 0.0);
-        assert!(dark > 2.0 * whole && bright < whole, "{whole} {dark} {bright}");
+        assert!(
+            dark > 2.0 * whole && bright < whole,
+            "{whole} {dark} {bright}"
+        );
         // And correction goes on top.
         let brighter = total(Some((0.5, 0.2)), 1.0) / bright;
         assert!((brighter - 2.0).abs() < 0.25, "{brighter}");
@@ -1230,7 +1234,10 @@ mod tests {
             };
             for stops in [-2.0f32, -1.0, 1.0, 1.5] {
                 let factor = total(stops, &wall) / total(0.0, &wall);
-                assert!((factor / stops.exp2() - 1.0).abs() < 0.2, "{stops}: {factor}");
+                assert!(
+                    (factor / stops.exp2() - 1.0).abs() < 0.2,
+                    "{stops}: {factor}"
+                );
             }
             let mut last = 0.0;
             for stops in [-2.0, -1.0, 0.0, 1.0, 2.0] {
@@ -1253,10 +1260,8 @@ mod tests {
                 let (wide, high) = turned(320, 240, rotation);
                 for (x, y) in [(40, 30), (300, 100), (150, 220)] {
                     let (ox, oy) = place(x, y, 320, 240, rotation, mirror);
-                    let (u, v) = super::lying(
-                        (ox as f32 / wide as f32, oy as f32 / high as f32),
-                        &camera,
-                    );
+                    let (u, v) =
+                        super::lying((ox as f32 / wide as f32, oy as f32 / high as f32), &camera);
                     assert!((u * 320.0 - x as f32).abs() <= 1.01, "{rotation} {mirror}");
                     assert!((v * 240.0 - y as f32).abs() <= 1.01, "{rotation} {mirror}");
                 }

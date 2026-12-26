@@ -693,15 +693,15 @@ mod tests {
     fn the_exposure_a_tap_asks_for_does_not_undo_it() {
         let (mut room, mut focus) = (Room::new(520.0), Focus::new(FROM..=TO, 494));
         room.run(&mut focus, 100, false);
+        room.light = 60;
         focus.aim(0.3, 0.6);
         assert!(focus.searching() && !focus.measuring());
         let mut searches = 0;
         for n in 0..300 {
-            // Every third frame, until frame 60, unless frames are compared.
-            let exposing = n % 3 == 0 && n < 60 && !focus.measuring();
+            // Every third frame, until frame 90, unless frames are compared.
+            let exposing = n % 3 == 0 && n < 90 && !focus.measuring();
             if exposing {
-                room.contrast += 2.0;
-                room.light += 3;
+                room.light += 6;
             }
             let before = focus.measuring();
             let bgra = room.picture();

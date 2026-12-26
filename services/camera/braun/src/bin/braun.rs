@@ -16,7 +16,9 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             other => {
-                eprintln!("braun: unknown argument {other}; usage: braun [--cpu] [--no-video] | --light-off");
+                eprintln!(
+                    "braun: unknown argument {other}; usage: braun [--cpu] [--no-video] | --light-off"
+                );
                 return ExitCode::from(2);
             }
         }

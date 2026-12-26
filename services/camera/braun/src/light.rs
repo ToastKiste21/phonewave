@@ -112,7 +112,9 @@ impl Lamp {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        let mut levels = note.split(' ').map(|level| level.trim().parse::<u32>().ok());
+        let mut levels = note
+            .split(' ')
+            .map(|level| level.trim().parse::<u32>().ok());
         // A note cut short was written just before the lamp was lit.
         let before = levels.next().flatten().unwrap_or(0);
         let ours = levels.next().flatten();

@@ -907,8 +907,8 @@ mod tests {
         for bright in [300.0, 900.0, 20.0] {
             let merged = merge(
                 burst(&camera, |frame, x, y| {
-                    let inside = (200..280).contains(&y)
-                        && (left(frame)..left(frame) + 60).contains(&x);
+                    let inside =
+                        (200..280).contains(&y) && (left(frame)..left(frame) + 60).contains(&x);
                     if inside { bright } else { wall(x, y) }
                 }),
                 &camera,
@@ -973,7 +973,9 @@ mod tests {
     fn a_moving_hand_is_not_motion() {
         let camera = camera(W as u32, H as u32);
         let merged = merge(
-            burst(&camera, |frame, x, y| wall(x + 2 * frame, y + 4 * (frame / 3))),
+            burst(&camera, |frame, x, y| {
+                wall(x + 2 * frame, y + 4 * (frame / 3))
+            }),
             &camera,
             W * 2,
             [1.0; 3],
