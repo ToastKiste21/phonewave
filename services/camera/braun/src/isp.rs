@@ -46,6 +46,8 @@ const SHOWN_CT: f32 = 5500.0;
 const KEEP_WARM: f32 = 0.4;
 /// White balance follows its estimate this much each frame, in log space.
 const AWB_SPEED: f32 = 0.25;
+/// So often, that is all but a hundredth of the way.
+const DEVELOP_BALANCES: usize = 16;
 /// Raw codes below clipping over which a cell goes to white.
 pub const CLIP_RAMP: f32 = 120.0;
 /// A clipping cell is a light source, and goes to white, as its colour
@@ -889,11 +891,25 @@ pub fn meter(
     wb: [f32; 3],
     metering: &Metering,
 ) -> Option<Exposure> {
+    let wanted = wanted(stats, current.digital, camera, wb, metering);
+    if wanted < AE_DEAD_BAND && wanted > 1.0 / AE_DEAD_BAND {
+        return None;
+    }
+    let factor = wanted.sqrt().clamp(1.0 / AE_STEP, AE_STEP);
+    let next = Exposure::of(current.total(camera) * factor, camera);
+    let changed = next.lines != current.lines
+        || (next.gain - current.gain).abs() > 0.01
+        || (next.digital - current.digital).abs() > 0.01;
+    changed.then_some(next)
+}
+
+/// How many times brighter `stats`, taken with `digital` gain, should be.
+fn wanted(stats: &Stats, digital: f32, camera: &Camera, wb: [f32; 3], metering: &Metering) -> f32 {
     let brighter = metering.stops.exp2();
-    let wanted = match metering.spot {
+    match metering.spot {
         // What was tapped is to be seen, whatever clips beside it.
         Some(spot) => {
-            let spot = stats.around(lying(spot, camera), wb, current.digital);
+            let spot = stats.around(lying(spot, camera), wb, digital);
             let mean = spot * SPOT_SHARE + stats.mean * (1.0 - SPOT_SHARE);
             TARGET_MEAN * brighter / mean.max(1e-4)
         }
@@ -905,16 +921,31 @@ pub fn meter(
             let by_highlights = HIGHLIGHT * brighter.min(1.0) / stats.high(share).max(1e-4);
             by_mean.min(by_highlights)
         }
-    };
-    if wanted < AE_DEAD_BAND && wanted > 1.0 / AE_DEAD_BAND {
-        return None;
     }
-    let factor = wanted.sqrt().clamp(1.0 / AE_STEP, AE_STEP);
-    let next = Exposure::of(current.total(camera) * factor, camera);
-    let changed = next.lines != current.lines
-        || (next.gain - current.gain).abs() > 0.01
-        || (next.digital - current.digital).abs() > 0.01;
-    changed.then_some(next)
+}
+
+/// How to show a photo whose light no preview has seen, from raw frame `data`
+/// of it, exposed for `exposure` microseconds x gain: the exposure to show it
+/// at, the digital gain, and the white balance, from that of the preview
+/// before it.
+pub fn develop_as(
+    data: &[u8],
+    stride: usize,
+    camera: &Camera,
+    before: &Rendering,
+    exposure: f32,
+    zoom: f32,
+    metering: &Metering,
+) -> (f32, f32, Rendering) {
+    let mut rendering = *before;
+    let (_, stats) = preview(data, stride, camera, before, 1.0, zoom, &Tone::new());
+    let wanted = wanted(&stats, 1.0, camera, before.wb, metering);
+    let digital = wanted.clamp(1.0, MAX_DIGITAL);
+    // All the way at once.
+    for _ in 0..DEVELOP_BALANCES {
+        balance(&stats, &mut rendering, &camera.colour, digital);
+    }
+    (exposure * wanted.min(1.0), digital, rendering)
 }
 
 /// Moves `rendering` toward the white balance `stats` show.
@@ -1033,8 +1064,8 @@ pub fn ccm_at(colour: &Colour, ct: f32) -> [f32; 9] {
 #[cfg(test)]
 mod tests {
     use super::{
-        Exposure, FLICKER, Metering, Rendering, TONE_POINTS, TONE_RANGE, Tone, clipped_light, lift,
-        tone_curve,
+        Exposure, FLICKER, Metering, Rendering, TONE_POINTS, TONE_RANGE, Tone, clipped_light,
+        develop_as, lift, tone_curve,
     };
     use crate::camera::{Bayer, place, tests::camera, turned};
 
@@ -1163,6 +1194,35 @@ mod tests {
         let exposure = Exposure::of(25_000.0, &camera);
         assert!((exposure.lines as f32 * camera.line_us - 20_000.0).abs() < 11.0);
         assert!((exposure.digital - 1.25).abs() < 0.01);
+    }
+
+    /// A flash photo is shown as bright as the preview would show it, and in
+    /// its own light's colour, however far off its exposure was planned.
+    #[test]
+    fn a_flash_photo_is_metered_on_its_own_frame() {
+        let camera = camera(320, 240);
+        let before = Rendering::neutral(&camera.colour);
+        for (codes, stops) in [(20, 0.0), (120, 0.0), (120, 1.0), (500, 0.0)] {
+            // Green twice as bright as red, blue between.
+            let data: Vec<u8> = (0..320 * 240)
+                .flat_map(|at| {
+                    let light = match (at / 320 % 2, at % 2) {
+                        (0, 1) => codes / 2,
+                        (1, 0) => codes * 4 / 5,
+                        _ => codes,
+                    };
+                    (((64 + light) as u16) << 4).to_le_bytes()
+                })
+                .collect();
+            let metering = Metering { spot: None, stops };
+            let (base, digital, rendering) =
+                develop_as(&data, 640, &camera, &before, 1000.0, 1.0, &metering);
+            let shown = lift(codes as f32 / 959.0 * base / 1000.0, digital);
+            let wanted = 0.18 * stops.exp2();
+            assert!((0.75..1.1).contains(&(shown / wanted)), "{codes}: {shown}");
+            assert!((rendering.wb[0] - 2.0).abs() < 0.05, "{:?}", rendering.wb);
+            assert!((rendering.wb[2] - 1.25).abs() < 0.05, "{:?}", rendering.wb);
+        }
     }
 
     /// Runs auto exposure on a frame whose light at (`x`, `y`) of the lying

@@ -39,9 +39,10 @@ pub enum Request {
     /// not know it leaves the exposure as it is.
     Exposure(f32),
     /// The lamp beside the camera: `LIGHT_OFF`, `LIGHT_ON` until told
-    /// otherwise, or `LIGHT_FLASH` for each photo only. Each camera opens
-    /// with it off, and it goes off with the camera. Only cameras that say
-    /// `light` have one.
+    /// otherwise, `LIGHT_FLASH` for each photo only, or `LIGHT_AUTO` for each
+    /// photo in the dark. Each camera opens with it off, and it goes off with
+    /// the camera. Only cameras that say `light` have one. To a braun that
+    /// does not know `LIGHT_AUTO` it is `LIGHT_OFF`.
     Light(u8),
 }
 
@@ -50,6 +51,7 @@ pub const EXPOSURE_MOST: f32 = 2.0;
 pub const LIGHT_OFF: u8 = 0;
 pub const LIGHT_ON: u8 = 1;
 pub const LIGHT_FLASH: u8 = 2;
+pub const LIGHT_AUTO: u8 = 3;
 
 /// What braun says.
 #[derive(Clone, Debug, PartialEq)]
@@ -546,7 +548,7 @@ impl Drop for Shared {
 mod tests {
     use std::os::fd::AsFd;
 
-    use super::{LIGHT_FLASH, Reply, Request, Shared, pair, recv, send};
+    use super::{LIGHT_AUTO, LIGHT_FLASH, Reply, Request, Shared, pair, recv, send};
 
     #[test]
     fn messages_round_trip() {
@@ -606,6 +608,7 @@ mod tests {
         assert_eq!(Request::ReleaseVideo(3).encode()[0], 8);
         assert_eq!(Request::Exposure(1.0).encode(), [9, 0, 0, 0x80, 0x3f]);
         assert_eq!(Request::Light(LIGHT_FLASH).encode(), [10, 2]);
+        assert_eq!(Request::Light(LIGHT_AUTO).encode(), [10, 3]);
         assert_eq!(Request::decode(&[9, 0, 0]), None);
         assert_eq!(Request::decode(&[10]), None);
         // What a braun does not know it passes over.

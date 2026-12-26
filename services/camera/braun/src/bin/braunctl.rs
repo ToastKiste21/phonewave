@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 
 use braun::camera;
 use braun::client::{self, Session};
-use braun::proto::{LIGHT_FLASH, LIGHT_ON, Reply, Request};
+use braun::proto::{LIGHT_AUTO, LIGHT_FLASH, LIGHT_ON, Reply, Request};
 use braun::record::{self, Recorder};
 
 const USAGE: &str = "usage:
   braunctl list               the cameras, found here without the daemon
   braunctl cameras            the cameras braun offers
   braunctl preview ID FILE    one preview frame, as a PPM
-  braunctl shot ID FILE [--flash] [--light] [--exposure=STOPS] [--meter=X,Y]
+  braunctl shot ID FILE [--flash[=auto]] [--light] [--exposure=STOPS] [--meter=X,Y]
                               a photo, as a JPEG
   braunctl record ID FILE SECONDS [WIDTHxHEIGHT] [--silent]
                               a video with the microphone, as an MP4; 1280x720
@@ -221,6 +221,7 @@ fn asked(options: &[&str]) -> Option<Vec<Request>> {
             Some(match option.split_once('=') {
                 None if *option == "--flash" => Request::Light(LIGHT_FLASH),
                 None if *option == "--light" => Request::Light(LIGHT_ON),
+                Some(("--flash", "auto")) => Request::Light(LIGHT_AUTO),
                 Some(("--exposure", stops)) => Request::Exposure(stops.parse().ok()?),
                 Some(("--meter", point)) => {
                     let (x, y) = point.split_once(',')?;
@@ -341,8 +342,25 @@ fn record(id: &str, file: &str, seconds: &str, options: &[&str]) -> Result<(), S
         summary.seconds,
         summary.frames.saturating_sub(1) as f32 / summary.seconds.max(0.001),
         summary.dropped,
-        if summary.sound { "with sound" } else { "silent" },
+        if summary.sound {
+            "with sound"
+        } else {
+            "silent"
+        },
         stopped.elapsed().as_secs_f32()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_photo_can_ask_for_each_flash() {
+        let ask = |option| asked(&[option]);
+        assert_eq!(ask("--flash"), Some(vec![Request::Light(LIGHT_FLASH)]));
+        assert_eq!(ask("--flash=auto"), Some(vec![Request::Light(LIGHT_AUTO)]));
+        assert_eq!(ask("--flash=never"), None);
+    }
 }

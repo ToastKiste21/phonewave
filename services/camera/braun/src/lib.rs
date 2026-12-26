@@ -31,6 +31,8 @@ pub mod photo;
 #[cfg(feature = "service")]
 pub mod profile;
 #[cfg(feature = "service")]
+mod pulse;
+#[cfg(feature = "service")]
 pub mod session;
 #[cfg(feature = "service")]
 pub mod v4l2;

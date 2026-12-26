@@ -137,17 +137,45 @@ libx264 and AAC. `braun --no-video` offers no video.
 
 A back camera says `light` when the kernel has a `white:flash` LED that braun
 may write. `Light(1)` burns it at half its brightness, for a video. With
-`Light(2)` it burns at its brightest for each photo: from the moment the photo
-has its place until its burst is in. Exposure and white balance settle in that
-light first, 10 to 45 frames, then the focus if the picture changed. The LED's
-strobe is not used.
+`Light(2)` it burns at its brightest once a photo has its place, and exposure
+and white balance settle in that light first, 10 to 45 frames, then the focus
+if the picture changed. `Light(3)` does so only for a photo in the dark: when
+the exposure as metered, without the user's correction, is over 300000 us x
+gain, about 25 lux for a lens around f/1.8. Pressed as the camera opens, the
+photo waits until exposure rests, a second at most.
+
+The photo itself is taken in a pulse of the LED's strobe, as bright and as long
+as the kernel allows, when braun may write `flash_brightness`, `flash_timeout`
+and `flash_strobe` (`src/pulse.rs`):
+
+1. The sensor is set to the pulse's exposure while the lamp still burns:
+   what the lamp added to the scene, eight times over. Two frames later the
+   lamp goes out and the strobe on.
+2. A frame counts when its rows were all exposed in the pulse, by the frame's
+   time: up to 4 frames at that exposure, then up to 4 at 1/8 of it, for what
+   is near the phone. The second exposure is asked for after 4 frames or 40% of
+   the pulse, and the frames until it has surely landed are left out.
+3. The strobe goes off. A frame with a band of rows darker than 0.7 of the
+   brightest frame's is left out: a pulse may end early.
+4. The photo is metered and white balanced on its own first frame, so the
+   planned eight need not be right. The groups are then developed as any.
+
+With a pulse of 384 ms at 30 frames a second that is 4 and 3 frames. Two
+pulses are a second apart at least, so the LED gets no more over time than it
+is made to burn at steadily. Without those rights, with a fault in
+`flash_fault`, or with less than two good frames, the photo is taken in the
+lamp's light, as a bracket like any other. `BRAUN_LOG_FLASH=1` logs what was
+metered, each frame's time and how many times brighter the pulse was.
+
+A device that is to have the pulse gives the group `video` those three files
+with a udev rule, as for `brightness`.
 
 The lamp goes back to what it was, unless someone else has set it since, when
 the camera closes for whatever reason, when the client is gone, and when it
 has taken no frame for 15 s. What it was is kept in the service's
 `RuntimeDirectory`, and `braun --light-off`, the service's `ExecStopPost`, puts
-the lamp out after a braun that was stopped or killed. Without that directory
-no camera has a `light`.
+the lamp and the strobe out after a braun that was stopped or killed. Without
+that directory no camera has a `light`.
 
 ## Photo
 
@@ -233,7 +261,7 @@ message. `braun::client` speaks it; `braun::proto` has the encoding.
 | `Record(width, height)` | Send every frame as video too, at this size as the sensor lies; `Record(0, 0)` stops |
 | `ReleaseVideo(slot)` | The video frame in `slot` is read |
 | `Exposure(stops)` | Expose this much more or less than metered, -2 to 2 stops; each camera opens at 0 |
-| `Light(light)` | The lamp: 0 off, 1 on, 2 a flash for each photo; each camera opens with it off |
+| `Light(light)` | The lamp: 0 off, 1 on, 2 a flash for each photo, 3 a flash for each photo in the dark; each camera opens with it off |
 
 | Reply | Meaning |
 |---|---|

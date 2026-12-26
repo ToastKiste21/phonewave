@@ -22,6 +22,7 @@ use crate::isp::{self, Exposure, Metering, Rendering, Tone};
 use crate::light::{Lamp, Light};
 use crate::photo::{self, Group};
 use crate::proto::{self, Reply, Request, Shared};
+use crate::pulse;
 
 /// Frames the sensor takes to apply new exposure controls, plus one.
 const SETTLE: usize = 3;
@@ -539,8 +540,14 @@ impl Session {
 
             let measuring = focus.as_ref().is_some_and(Focus::measuring);
             let mut ready = light.frame(since_exposure == 0 || measuring);
-            if waiting.frame(|| DARKROOM.enter(memory, darkroom::free)) {
-                if let Some(lit) = light.photo(exposure, &rendering, &camera) {
+            let stops = aim.metering.stops;
+            if waiting.frame(|| {
+                // Pressed as the camera opened: is it dark?
+                (!light.undecided(exposure, stops, &camera))
+                    .then(|| DARKROOM.enter(memory, darkroom::free))
+                    .flatten()
+            }) {
+                if let Some(lit) = light.photo(exposure, stops, &rendering, &camera) {
                     exposure = lit;
                     device
                         .expose(exposure.lines, exposure.gain)
@@ -565,7 +572,8 @@ impl Session {
             if light.settled()
                 && let Some((shot, place)) = waiting.due(sharp)
             {
-                self.shoot(shot, place, &mut device, exposure, &rendering)
+                let how = (exposure, &rendering, &aim.metering);
+                self.shoot(shot, place, &mut device, how, &mut light)
                     .map_err(failed)?;
                 // Back to the preview's exposure.
                 if let Some(before) = light.taken() {
@@ -748,8 +756,8 @@ impl Session {
         (shot, size, fds): Shot,
         place: Place<'static>,
         device: &mut Device,
-        exposure: Exposure,
-        rendering: &Rendering,
+        (exposure, rendering, metering): (Exposure, &Rendering, &Metering),
+        light: &mut Light,
     ) -> std::io::Result<()> {
         let mut files = fds.into_iter().map(File::from);
         let Some(jpeg) = files.next() else {
@@ -762,7 +770,12 @@ impl Session {
         if let (Some(raw), Some(notes)) = (files.next(), files.next()) {
             keep_raw(device, raw, notes, exposure, rendering)?;
         }
-        let groups = burst(device, exposure)?;
+        let flashed = flashed(device, exposure, light)?;
+        let pulsed = flashed.is_some();
+        let groups = match flashed {
+            Some(groups) => groups,
+            None => burst(device, exposure)?,
+        };
         tell(&self.socket, &Reply::Captured(shot));
         let camera = device.camera.clone();
         let stride = device.stride();
@@ -770,18 +783,19 @@ impl Session {
         let rendering = *rendering;
         let base = exposure.on_sensor(&camera);
         let zoom = self.zoom;
+        let metering = *metering;
         std::thread::spawn(move || {
             let _place = place;
+            let (base, digital, rendering) = if pulsed {
+                let (first, exposure) = (&groups[0].frames[0], groups[0].exposure);
+                isp::develop_as(
+                    first, stride, &camera, &rendering, exposure, zoom, &metering,
+                )
+            } else {
+                (base, exposure.digital, rendering)
+            };
             let reply = match photo::develop(
-                groups,
-                &camera,
-                stride,
-                base,
-                exposure.digital,
-                zoom,
-                size,
-                &rendering,
-                jpeg,
+                groups, &camera, stride, base, digital, zoom, size, &rendering, jpeg,
             ) {
                 Ok(()) => Reply::Saved(shot),
                 Err(error) => Reply::Failed(shot, format!("developing the photo: {error}")),
@@ -810,6 +824,27 @@ fn burst(device: &mut Device, exposure: Exposure) -> std::io::Result<Vec<Group>>
             exposure: group_exposure.on_sensor(&camera),
             frames,
         });
+    }
+    Ok(groups)
+}
+
+/// Takes the burst in the flash's pulse. `None` when this photo gets none, or
+/// it failed: then the lamp burns again.
+fn flashed(
+    device: &mut Device,
+    exposure: Exposure,
+    light: &mut Light,
+) -> std::io::Result<Option<Vec<Group>>> {
+    let camera = device.camera.clone();
+    let stride = device.stride();
+    let Some(plan) = light.plan(exposure, &camera) else {
+        return Ok(None);
+    };
+    let taken = pulse::take(device, &camera, stride, &plan, |_| light.fire())?;
+    light.fired();
+    let groups = taken.and_then(|taken| taken.groups(&camera, stride, &plan));
+    if groups.is_none() {
+        light.relight();
     }
     Ok(groups)
 }
