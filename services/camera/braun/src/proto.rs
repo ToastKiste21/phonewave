@@ -412,6 +412,9 @@ pub fn recv(socket: BorrowedFd<'_>, wait: bool) -> io::Result<Option<(Vec<u8>, V
         let error = io::Error::last_os_error();
         match error.kind() {
             io::ErrorKind::Interrupted => continue,
+            // The other end left without reading everything. That is said
+            // once; what it had sent comes after, and then the end.
+            io::ErrorKind::ConnectionReset => continue,
             io::ErrorKind::WouldBlock if !wait => return Ok(None),
             _ => return Err(error),
         }

@@ -161,6 +161,26 @@ impl Focus {
         }
     }
 
+    /// The picture has shown something else for a while. Shorter may be only
+    /// the finger on the shutter.
+    pub fn elsewhere(&self) -> bool {
+        matches!(&self.phase, Phase::Watch(watch) if watch.changed >= LASTS)
+    }
+
+    /// The light or the exposure is about to be another. What a search has
+    /// measured so far cannot be compared with what comes: it starts again
+    /// once the exposure rests. Returns where the lens goes until then.
+    pub fn restart(&mut self) -> Option<u32> {
+        let back = match &self.phase {
+            Phase::Watch(_) => return None,
+            Phase::Rest(..) => None,
+            Phase::Search(search) => Some(search.before),
+        };
+        self.phase = Phase::Rest(0, 0);
+        self.at = back.unwrap_or(self.at);
+        back
+    }
+
     /// What the search that just ended measured, and where the lens went.
     pub fn found(&self) -> Option<String> {
         let Phase::Watch(_) = self.phase else {
@@ -176,13 +196,14 @@ impl Focus {
     }
 
     /// Frames were taken with another exposure: they say nothing about the
-    /// picture.
-    pub fn interrupted(&mut self) {
+    /// picture. Returns where the lens has to go, if anywhere.
+    pub fn interrupted(&mut self) -> Option<u32> {
         if let Phase::Watch(watch) = &mut self.phase {
             watch.last = None;
             watch.changed = 0;
             watch.still = 0;
         }
+        self.restart()
     }
 
     /// Looks at the next frame. `exposing` says the exposure was changed for
@@ -675,6 +696,33 @@ mod tests {
         room.lens = focus.hurry().expect("the picture has changed");
         assert!(room.run(&mut focus, 100, false) < 40);
         assert!(near(&room), "{}", room.lens);
+    }
+
+    /// A photo is taken, or the flash's lamp lit, in the middle of a search:
+    /// the frames after it are nearly black, or in another light.
+    #[test]
+    fn a_search_broken_off_starts_again() {
+        for broken in [6, 12, 20, 30] {
+            let (mut room, mut focus) = (Room::new(640.0), Focus::new(FROM..=TO, 494));
+            for _ in 0..broken {
+                room.step(&mut focus, false);
+            }
+            assert!(focus.measuring());
+            room.lens = focus.interrupted().expect("the lens goes back");
+            assert_eq!(room.lens, 494);
+            assert!(focus.searching() && !focus.measuring());
+            let (light, contrast) = (room.light, room.contrast);
+            (room.light, room.contrast) = (4, 0.0);
+            for _ in 0..3 {
+                room.step(&mut focus, false);
+            }
+            (room.light, room.contrast) = (light, contrast);
+            assert!(room.run(&mut focus, 100, false) < 50);
+            assert!(near(&room), "{broken}: {}", room.lens);
+            // At rest there is nothing to start again.
+            assert_eq!(focus.interrupted(), None);
+            assert!(!focus.searching());
+        }
     }
 
     #[test]

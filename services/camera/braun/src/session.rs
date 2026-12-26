@@ -209,6 +209,21 @@ impl Aim {
         }
     }
 
+    /// A photo is asked for. If the picture has left what was tapped, the
+    /// spot is no more, though the phone is not still yet: focus and exposure
+    /// go back to the middle first.
+    fn pressed(&mut self, focus: Option<&mut Focus>) {
+        if self.metering.spot.is_none() {
+            return;
+        }
+        match focus {
+            Some(focus) if focus.elsewhere() => focus.aim(0.5, 0.5),
+            None if self.watch.as_ref().is_some_and(Focus::elsewhere) => self.watch = None,
+            _ => return,
+        }
+        self.metering.spot = None;
+    }
+
     /// Hands `focus` the next frame; returns where the lens has to go. When
     /// it follows the picture elsewhere, the spot is no more.
     fn frame(
@@ -467,6 +482,8 @@ impl Session {
         let mut recording: Option<Recording> = None;
         // The client is done with the camera, but not yet its photos.
         let mut leaving: Option<(Stop, Instant)> = None;
+        // Nothing can be sent to the client any more.
+        let mut gone = false;
         let memory = photo::memory(
             &camera,
             device.stride(),
@@ -479,8 +496,16 @@ impl Session {
             while leaving.is_none() {
                 let (request, fds) = match self.next(false) {
                     Ok(Some(next)) => next,
-                    Ok(None) => break,
-                    Err(()) => return Ok(Stop::Gone),
+                    Ok(None) if !gone => break,
+                    // It left, and all it had said is heard. Its photos are
+                    // taken, as after `Close`.
+                    Ok(None) | Err(()) => {
+                        if waiting.shots.is_empty() {
+                            return Ok(Stop::Gone);
+                        }
+                        leaving = Some((Stop::Gone, Instant::now() + LAST_PHOTOS));
+                        break;
+                    }
                 };
                 match request {
                     Request::Open(next) if next != id => {
@@ -547,12 +572,19 @@ impl Session {
                     .then(|| DARKROOM.enter(memory, darkroom::free))
                     .flatten()
             }) {
+                if leaving.is_none() {
+                    aim.pressed(focus.as_mut());
+                }
                 if let Some(lit) = light.photo(exposure, stops, &rendering, &camera) {
                     exposure = lit;
                     device
                         .expose(exposure.lines, exposure.gain)
                         .map_err(failed)?;
                     since_exposure = 0;
+                    // A search goes on in the lamp's light only.
+                    if let Some(at) = focus.as_mut().and_then(Focus::restart) {
+                        device.focus(at).map_err(failed)?;
+                    }
                 }
                 ready = light.settled();
             }
@@ -583,8 +615,8 @@ impl Session {
                     .expose(exposure.lines, exposure.gain)
                     .map_err(failed)?;
                 since_exposure = 0;
-                if let Some(focus) = &mut focus {
-                    focus.interrupted();
+                if let Some(at) = focus.as_mut().and_then(Focus::interrupted) {
+                    device.focus(at).map_err(failed)?;
                 }
             }
 
@@ -681,7 +713,9 @@ impl Session {
                     sequence,
                 };
                 if proto::send(self.socket.as_fd(), &frame.encode(), &[]).is_err() {
-                    return Ok(Stop::Gone);
+                    // It may have asked for a photo before.
+                    gone = true;
+                    continue;
                 }
             }
             // After the preview, so recording never holds that up. The raw
@@ -702,7 +736,7 @@ impl Session {
                                 time: frame_time,
                             };
                             if proto::send(self.socket.as_fd(), &video.encode(), &[]).is_err() {
-                                return Ok(Stop::Gone);
+                                gone = true;
                             }
                         }
                     }
@@ -710,6 +744,9 @@ impl Session {
                         eprintln!("braun: {}: recording failed ({error})", camera.id);
                         tell(&self.socket, &Reply::RecordFailed(error));
                         recording = None;
+                        // Its job may still run, so the next preview cannot
+                        // use it: that goes on on the CPU.
+                        gpu_session = None;
                     }
                 }
             }
@@ -929,6 +966,54 @@ mod tests {
             assert_eq!(aim.metering.stops, 1.0);
             assert!(aim.watch.is_none());
         }
+    }
+
+    /// The phone is on its way elsewhere when the shutter is pressed: the
+    /// photo is not metered and focused where the last subject was tapped.
+    #[test]
+    fn a_photo_of_something_else_forgets_the_tapped_spot() {
+        for lens in [false, true] {
+            let mut focus = lens.then(|| Focus::new(400..=700, 500));
+            let mut aim = Aim::default();
+            watch(&mut aim, &mut focus, 12, 100);
+            aim.tap(0.2, 0.7, focus.as_mut());
+            watch(&mut aim, &mut focus, 12, 300);
+            aim.pressed(focus.as_mut());
+            assert_eq!(aim.metering.spot, Some((0.2, 0.7)));
+            // The finger shakes the phone.
+            watch(&mut aim, &mut focus, 50, 2);
+            aim.pressed(focus.as_mut());
+            assert_eq!(aim.metering.spot, Some((0.2, 0.7)));
+            // Another subject, but the phone is not still yet.
+            watch(&mut aim, &mut focus, 50, 2);
+            watch(&mut aim, &mut focus, 25, 1);
+            assert_eq!(aim.metering.spot, Some((0.2, 0.7)));
+            aim.pressed(focus.as_mut());
+            assert_eq!(aim.metering.spot, None);
+            assert!(aim.watch.is_none());
+            // The exposure rests before the search.
+            assert!(focus.is_none_or(|focus| focus.searching() && !focus.measuring()));
+        }
+    }
+
+    /// The shutter is pressed and the app ends, with frames it never read.
+    #[test]
+    fn a_client_that_left_is_heard_to_the_end() {
+        let (ours, theirs) = proto::pair().unwrap();
+        let session = Session {
+            id: 0,
+            socket: Arc::new(ours),
+            zoom: 1.0,
+        };
+        let frame = Reply::Captured(1);
+        proto::send(session.socket.as_fd(), &frame.encode(), &[]).unwrap();
+        proto::send(theirs.as_fd(), &Request::Shoot(7, None).encode(), &[]).unwrap();
+        drop(theirs);
+        assert!(matches!(
+            session.next(false),
+            Ok(Some((Request::Shoot(7, None), _)))
+        ));
+        assert!(session.next(false).is_err());
     }
 
     /// Three photos pressed at once, two of them in development: the third

@@ -1345,11 +1345,14 @@ fn video_params(
 
 impl Drop for GpuSession {
     fn drop(&mut self) {
+        // A job that timed out may still run, also one of the video's: wait
+        // before anything it uses is released.
+        // SAFETY: the device lives as long as `gpu`.
+        let _ = unsafe { self.gpu.device.device_wait_idle() };
         self.stop_recording();
         let device = &self.gpu.device;
-        // SAFETY: wait for queue idle before releasing session resources.
+        // SAFETY: the queue is idle and nothing is submitted any more.
         unsafe {
-            let _ = device.device_wait_idle();
             device.destroy_fence(self.fence, None);
             device.destroy_command_pool(self.command_pool, None);
             device.destroy_descriptor_pool(self.descriptor_pool, None);
